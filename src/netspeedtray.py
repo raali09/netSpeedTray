@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import atexit
@@ -45,7 +44,8 @@ try:
         format_bytes,
         format_duration,
         shorten,
-        compare_versions
+        compare_versions,
+        _maybe_int,
     )
 except ImportError as _exc:
     _MSG = (
@@ -93,7 +93,7 @@ def _read_version() -> str:
                 return ver
         except OSError:
             continue
-    return "2.7.0"
+    return "2.18.4"
 
 
 APP_VERSION = _read_version()
@@ -116,6 +116,7 @@ DRAG_THRESHOLD_PX = 3
 UPDATE_CHECK_DELAY_MS = 1800
 CONFIG_SAVE_DEBOUNCE_MS = 700
 PING_INTERVAL = 8.0
+OFFLINE_CONFIRM_ROUNDS = 3
 TASKBAR_PROBE_INTERVAL = 1.0
 TASKBAR_CACHE_TTL = 2.0
 # Adaptive z-order: run fast while the widget keeps losing z-order (e.g. right
@@ -162,6 +163,22 @@ def scale_pts(widget: tk.Misc, pts: int) -> int:
 def scale_px(widget: tk.Misc, px: int) -> int:
     """Scale a pixel dimension according to the widget's system DPI."""
     return max(1, int(round(px * dpi_scale(widget))))
+
+
+def format_speed_live(bytes_per_sec: float) -> str:
+    """Format live throughput with stable decimals across unit boundaries."""
+    try:
+        bps = max(0.0, float(bytes_per_sec))
+    except (TypeError, ValueError):
+        return "0.0 KB/s"
+    kb = bps / 1024.0
+    if kb < 1023.95:
+        return f"{kb:.1f} KB/s"
+    mb = kb / 1024.0
+    if mb < 1023.5:
+        return f"{mb:.0f} MB/s" if mb >= 99.95 else f"{mb:.1f} MB/s"
+    gb = mb / 1024.0
+    return f"{gb:.0f} GB/s" if gb >= 99.95 else f"{gb:.1f} GB/s"
 
 
 def _resolve_font_family() -> str:
@@ -234,6 +251,13 @@ CONTENT_PAD_Y = 0
 ICON_GAP = 1
 SEP_PAD = 1
 VALUE_SAMPLE = "999 MB/s"
+VALUE_SAMPLES = (
+    "1023.9 KB/s",
+    "999.9 KB/s",
+    "1023 MB/s",
+    "99.9 MB/s",
+    "1023 GB/s",
+)
 GLYPH_PAD_X = 4
 GLYPH_PAD_Y = 4
 
@@ -670,12 +694,11 @@ class Config:
         else:
             self.data["ping_host"] = self.data["ping_host"].strip()
         try:
-            port = int(self.data.get("ping_port", 53))
-            if not (1 <= port <= 65535):
-                port = 53
+            self.data["ping_port"] = max(
+                1, min(65535, int(self.data.get("ping_port", 53)))
+            )
         except (TypeError, ValueError):
-            port = 53
-        self.data["ping_port"] = port
+            self.data["ping_port"] = 53
         try:
             self.data["ui_version"] = max(0, int(self.data.get("ui_version", 0)))
         except (TypeError, ValueError):
@@ -717,10 +740,13 @@ class Config:
 
     def migrate(self) -> None:
         """Run forward-only schema migrations keyed on ``ui_version``."""
-        try:
-            old_version = int(self.data.get("ui_version", 0))
-        except (TypeError, ValueError):
+        if "ui_version" not in self.loaded_keys:
             old_version = 0
+        else:
+            try:
+                old_version = int(self.data.get("ui_version", 0))
+            except (TypeError, ValueError):
+                old_version = 0
         if old_version >= UI_VERSION:
             return
         if "show_sysload" not in self.loaded_keys or old_version < 2:
@@ -1014,7 +1040,7 @@ class ProcessScanner:
 
 
 class PingMonitor:
-    """Non-blocking, thread-safe TCP latency and jitter probe."""
+    """Non-blocking, thread-safe TCP latency and jitter probe (IPv4 + IPv6)."""
 
     DEFAULT_TARGETS: List[Tuple[str, int]] = [("1.1.1.1", 53), ("8.8.8.8", 53)]
 
@@ -1023,6 +1049,7 @@ class PingMonitor:
         self._jitter_value = "--"
         self._last = 0.0
         self._busy = False
+        self._fail_streak = 0
         self._samples: List[float] = []
         self._lock = threading.Lock()
         self._targets: List[Tuple[str, int]] = []
@@ -1055,6 +1082,7 @@ class PingMonitor:
         with self._lock:
             self._targets = targets
             self._samples.clear()
+            self._fail_streak = 0
             self._value = "--"
             self._jitter_value = "--"
 
@@ -1067,25 +1095,26 @@ class PingMonitor:
             targets = list(self._targets)
         threading.Thread(target=self._probe, args=(targets,), daemon=True).start()
 
-    def _probe(self, targets: List[Tuple[str, int]]) -> None:
+    def _probe(self, targets: Optional[List[Tuple[str, int]]] = None) -> None:
+        if targets is None:
+            with self._lock:
+                targets = list(self._targets)
         result = "--"
         sample_ms: Optional[float] = None
         try:
             for host, port in targets:
                 try:
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                        sock.settimeout(0.75)
-                        t0 = time.perf_counter()
-                        sock.connect((host, port))
-                        diff_ms = (time.perf_counter() - t0) * 1000.0
-                        sample_ms = diff_ms
-                        result = f"{diff_ms:.0f} ms"
+                    t0 = time.perf_counter()
+                    with socket.create_connection((host, port), timeout=0.75):
+                        sample_ms = (time.perf_counter() - t0) * 1000.0
+                        result = f"{sample_ms:.0f} ms"
                     break
                 except OSError:
                     continue
         finally:
             with self._lock:
                 if sample_ms is not None:
+                    self._fail_streak = 0
                     self._samples.append(sample_ms)
                     if len(self._samples) > 10:
                         self._samples.pop(0)
@@ -1097,10 +1126,11 @@ class PingMonitor:
                         jitter_res = f"{sum(diffs) / len(diffs):.0f} ms"
                     else:
                         jitter_res = "--"
-                elif not self._samples:
-                    jitter_res = "--"
                 else:
-                    jitter_res = self._jitter_value
+                    self._fail_streak += 1
+                    jitter_res = self._jitter_value if self._samples else "--"
+                    if self._fail_streak >= OFFLINE_CONFIRM_ROUNDS:
+                        result = "offline"
 
                 self._value = result
                 self._jitter_value = jitter_res
@@ -1308,7 +1338,7 @@ class UpdateChecker:
                     return self.latest
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                # Fallback: inspect releases list but ignore drafts/pre-releases.
+                # Fallback: inspect releases list while ignoring drafts/pre-releases.
                 try:
                     rel_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
                     req2 = urllib.request.Request(rel_url, headers=headers)
@@ -1421,13 +1451,21 @@ def _ensure_updater_dir() -> str:
 
 
 def _cleanup_old_backup() -> None:
-    """Best-effort cleanup of leftover .old binary / temp updater artifacts."""
+    """Best-effort cleanup of leftover .old binary from a previous update."""
     if not getattr(sys, "frozen", False):
         return
     backup_exe = sys.executable + ".old"
     try:
         if os.path.exists(backup_exe):
             os.remove(backup_exe)
+    except OSError:
+        pass
+
+
+def _safe_remove(path: str) -> None:
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
     except OSError:
         pass
 
@@ -1482,14 +1520,6 @@ def download_update(
         return False, str(exc) or "Download failed."
 
 
-def _safe_remove(path: str) -> None:
-    try:
-        if path and os.path.exists(path):
-            os.remove(path)
-    except OSError:
-        pass
-
-
 def _bat_escape(path: str) -> str:
     """Escape percent signs so paths survive expansion inside a .bat script."""
     return path.replace("%", "%%")
@@ -1517,7 +1547,7 @@ def install_update(temp_exe: str) -> bool:
     try:
         with open(updater_path, "w", encoding="utf-8") as fh:
             fh.write("@echo off\r\n")
-            # Avoid `timeout` which aborts immediately when stdin is closed under CREATE_NO_WINDOW.
+            # Avoid `timeout` which exits immediately when stdin is closed under CREATE_NO_WINDOW.
             fh.write("ping -n 3 127.0.0.1 >nul\r\n")
             fh.write(f'del /f /q "{e_bak}" >nul 2>&1\r\n')
             fh.write(f'rename "{e_cur}" "{e_bak_name}" >nul 2>&1\r\n')
@@ -1674,8 +1704,7 @@ class Tooltip:
             )
             self.net_label.pack(fill="x", pady=(0, 4))
 
-            sep = tk.Frame(inner, height=1, bg=BORDER_SOFT)
-            sep.pack(fill="x", pady=(2, 4))
+            tk.Frame(inner, height=1, bg=BORDER_SOFT).pack(fill="x", pady=(2, 4))
 
             tk.Label(
                 inner,
@@ -1948,7 +1977,7 @@ class AppUsageDashboard:
 
 
 class ModernContextPanel:
-    """Primary right-click panel exposing all settings and v2.7.0 features."""
+    """Primary right-click panel exposing all settings and v2.7+ features."""
 
     def __init__(self, widget: SpeedWidget) -> None:
         self.widget = widget
@@ -2865,7 +2894,7 @@ class SpeedWidget:
         self.sysload = SystemLoad()
         self.scanner = ProcessScanner()
         try:
-            ping_port = int(self.config.get("ping_port", 53))
+            ping_port = max(1, min(65535, int(self.config.get("ping_port", 53))))
         except (TypeError, ValueError):
             ping_port = 53
         self.ping = PingMonitor(str(self.config.get("ping_host", "")), ping_port)
@@ -2889,6 +2918,7 @@ class SpeedWidget:
 
         self.last_down = self.last_up = 0.0
         self._idle_ticks = 0
+        self._hovered = False
         self._faded = False
         self._closing = False
         self._last_system_sample = 0.0
@@ -2964,6 +2994,23 @@ class SpeedWidget:
         atexit.register(self._atexit_flush)
         self._tick()
         self._zorder_loop()
+
+    def _link_up(self) -> bool:
+        """True when at least one non-loopback, non-pseudo adapter is up."""
+        try:
+            stats = psutil.net_if_stats() or {}
+        except Exception:
+            return True  # fail open
+        if not stats:
+            return True  # fail open
+        ignore_tokens = ("loopback", "pseudo", "teredo", "isatap")
+        for name, st in stats.items():
+            low = str(name).lower()
+            if low == "lo" or any(tok in low for tok in ignore_tokens):
+                continue
+            if getattr(st, "isup", False):
+                return True
+        return False
 
     def _build_window(self) -> None:
         """Two-layer transparent-key stack: bg_window (card+alpha) and root (crisp text)."""
@@ -3137,7 +3184,9 @@ class SpeedWidget:
         pad_x = int(round(GLYPH_PAD_X * self.ui_scale))
         pad_y = int(round(GLYPH_PAD_Y * self.ui_scale))
         self.icon_px = self._text_size("\u2193", self.font_icon)[0] + pad_x
-        self._value_px_max = self._text_size(VALUE_SAMPLE, self.font_value)[0] + pad_x
+        self._value_px_max = (
+            max(self._text_size(s, self.font_value)[0] for s in VALUE_SAMPLES) + pad_x
+        )
         self.badge_px = (
             max(
                 self._text_size("CPU 100%", self.font_system)[0],
@@ -3514,7 +3563,6 @@ class SpeedWidget:
             font=FONT_MENU,
             disabledforeground=FG_LABEL,
         )
-        # Keep Tk variables and reusable submenu widgets for ModernContextPanel.
         self._menu_host = tk.Menu(self.root, **menu_opts)
         self.lock_var = tk.BooleanVar(value=self.locked)
         self.adapter_var = tk.StringVar(value=self.adapter)
@@ -3645,9 +3693,7 @@ class SpeedWidget:
                 host, _, port_s = value.rpartition(":")
                 host = host.strip()
                 try:
-                    port = int(port_s)
-                    if not (1 <= port <= 65535):
-                        raise ValueError("port out of range")
+                    port = max(1, min(65535, int(port_s)))
                 except ValueError:
                     self._show_simple_message(
                         "Invalid port",
@@ -3837,9 +3883,7 @@ class SpeedWidget:
         win.geometry(
             f"+{(sw - win.winfo_width()) // 2}+{(sh - win.winfo_height()) // 2}"
         )
-        win.after(
-            60, lambda: win.focus_force() if win.winfo_exists() else None
-        )
+        win.after(60, lambda: win.focus_force() if win.winfo_exists() else None)
 
     # ------------------------------------------------------------------
     # Positioning, Taskbar Docking & Z-Order
@@ -4002,7 +4046,6 @@ class SpeedWidget:
         ).start()
 
     def _fetch_net_info(self, adapter: str) -> None:
-        # Reset fresh values so disconnected adapters never keep stale IPs/Wi-Fi.
         info = {"local_ip": "--", "public_ip": "--", "wifi": "--"}
         try:
             try:
@@ -4136,8 +4179,6 @@ class SpeedWidget:
         x, y = self.config.get("x"), self.config.get("y")
         if not isinstance(x, int) or not isinstance(y, int) or not self._on_screen(x, y):
             x, y = self._default_position()
-        # Preserve positions docked inside the taskbar instead of pushing them
-        # back into rcWork on startup.
         if not self._position_in_taskbar(int(x), int(y)):
             x, y = self._clamp_to_work_area(int(x), int(y))
         if self.config.get("snap_edges"):
@@ -4271,11 +4312,13 @@ class SpeedWidget:
         self._on_toggle_compact()
 
     def _on_enter(self, _event: tk.Event) -> None:
+        self._hovered = True
         self._cancel_tip_timers()
         self._set_faded(False)
         self._tip_after_id = self.root.after(TOOLTIP_DELAY_MS, self._show_tooltip)
 
     def _on_leave(self, _event: tk.Event) -> None:
+        self._hovered = False
         self._cancel_tip_timers()
         self._hide_after_id = self.root.after(120, self.tooltip.hide)
 
@@ -4414,7 +4457,6 @@ class SpeedWidget:
         try:
             self.ping.maybe_probe()
             self._refresh_net_info()
-            # Only scan connections / sample per-process I/O while tooltip is visible.
             if self.tooltip.visible:
                 self.scanner.maybe_scan()
                 if now - self._proc_speed_last >= 1.0:
@@ -4450,6 +4492,19 @@ class SpeedWidget:
     def _update_idle_state(self, down: float, up: float) -> None:
         if not self.config.get("auto_hide"):
             return
+        hovered = bool(getattr(self, "_hovered", False))
+        tooltip = getattr(self, "tooltip", None)
+        tip_open = bool(tooltip and getattr(tooltip, "visible", False))
+        ctx = getattr(self, "context_panel", None)
+        ctx_open = bool(ctx and getattr(ctx, "window", None) is not None)
+        dash = getattr(ctx, "dashboard", None) if ctx else None
+        dash_open = bool(dash and getattr(dash, "window", None) is not None)
+        pop = getattr(self, "opacity_popup", None)
+        pop_open = bool(pop and getattr(pop, "window", None) is not None)
+        if hovered or tip_open or ctx_open or dash_open or pop_open:
+            self._idle_ticks = 0
+            self._set_faded(False)
+            return
         if max(down, up) < IDLE_BPS:
             self._idle_ticks += 1
             if self._idle_ticks >= IDLE_TICKS:
@@ -4478,8 +4533,6 @@ class SpeedWidget:
         x, y = self.config.get("x"), self.config.get("y")
         if not (isinstance(x, int) and isinstance(y, int)):
             return
-        # If the display layout changed and the locked spot is now off-screen,
-        # recover cleanly instead of pinning the widget out of sight.
         if not self._on_screen(x, y):
             nx, ny = self._default_position()
             self._move_windows(nx, ny)
