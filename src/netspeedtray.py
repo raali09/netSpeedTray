@@ -45,8 +45,7 @@ try:
         format_bytes,
         format_duration,
         shorten,
-        compare_versions,
-        _maybe_int,
+        compare_versions
     )
 except ImportError as _exc:
     _MSG = (
