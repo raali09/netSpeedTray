@@ -44,10 +44,13 @@ def format_speed(value: float) -> str:
     kb = max(0.0, val) / 1024.0
     if kb >= 1023.5 * 1024.0:
         gb = kb / (1024.0 * 1024.0)
-        return f"{gb:.1f} GB/s" if gb < 100 else f"{gb:.0f} GB/s"
+        # Drop the decimal once the value *rounds* to 100 as well, otherwise
+        # 99.95-99.99 rendered as "100.0 GB/s" — one character wider than the
+        # widest sample the card reserves space for.
+        return f"{gb:.0f} GB/s" if gb >= 99.95 else f"{gb:.1f} GB/s"
     if kb >= 1023.5:
         mb = kb / 1024.0
-        return f"{mb:.0f} MB/s" if mb >= 100 else f"{mb:.1f} MB/s"
+        return f"{mb:.0f} MB/s" if mb >= 99.95 else f"{mb:.1f} MB/s"
     if kb < 0.5:
         return "0 KB/s"
     return f"{kb:.0f} KB/s"
@@ -71,10 +74,10 @@ def format_speed_live(value: float) -> str:
     kb = max(0.0, val) / 1024.0
     if kb >= 1023.95 * 1024.0:
         gb = kb / (1024.0 * 1024.0)
-        return f"{gb:.1f} GB/s" if gb < 100 else f"{gb:.0f} GB/s"
+        return f"{gb:.0f} GB/s" if gb >= 99.95 else f"{gb:.1f} GB/s"
     if kb >= 1023.95:
         mb = kb / 1024.0
-        return f"{mb:.1f} MB/s" if mb < 100 else f"{mb:.0f} MB/s"
+        return f"{mb:.0f} MB/s" if mb >= 99.95 else f"{mb:.1f} MB/s"
     return f"{kb:.1f} KB/s"
 
 
@@ -89,22 +92,6 @@ def format_bytes(total: float) -> str:
         if total < 1024 or unit == "PB":
             return f"{total:.{0 if unit == 'KB' else 2}f} {unit}"
     return f"{total:.2f} PB"
-
-
-def format_bytes_compact(total: float) -> str:
-    """Ultra-compact byte total for the widget's status strip.
-
-    v2.15.0: the strip used the wide ``format_bytes`` text ("999.99 GB"),
-    whose reserved width stretched the card well past the speed + badge
-    content. ``1.2G`` / ``340M`` / ``872K`` keeps the card narrow.
-    """
-    value = max(0.0, float(total))
-    for suffix, threshold in (("T", 1024 ** 4), ("G", 1024 ** 3),
-                              ("M", 1024 ** 2), ("K", 1024)):
-        if value >= threshold:
-            scaled = value / threshold
-            return f"{scaled:.0f}{suffix}" if scaled >= 100 else f"{scaled:.1f}{suffix}"
-    return f"{int(value)}B"
 
 
 def format_duration(seconds: float) -> str:

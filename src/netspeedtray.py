@@ -5,6 +5,8 @@ import json
 import logging
 import math
 import os
+import queue
+import re
 import socket
 import subprocess
 import sys
@@ -87,6 +89,7 @@ ADAPTER_REFRESH_INTERVAL = 30.0
 TOOLTIP_REFRESH_INTERVAL = 2.0
 SYSTEM_REFRESH_MS = 3000
 TOTALS_SAVE_INTERVAL = 30.0
+UI_QUEUE_POLL_MS = 100
 EDGE_MARGIN = 10
 SNAP_DISTANCE = 24
 UPDATE_CHECK_DELAY_MS = 1800
@@ -127,6 +130,11 @@ FG_CHECK = "#55C7F3"
 # still rebinds them per theme.
 BG_HOVER = "#243343"
 SHADOW_COLOR = "#071019"
+# High-Contrast card text: the HC surface is light (#F0F0F0), so the dark
+# theme's light readings would be unreadable on it (1.05-1.55:1 contrast).
+HC_TEXT = "#000000"
+HC_DIM = "#1F1F1F"
+HC_ALERT = "#B00020"
 
 # --- Glass card surface (v2.17.0) --------------------------------------------
 # The card is painted as a vertical 3-stop gradient (sheen -> top -> bottom)
@@ -295,13 +303,11 @@ CONTENT_PAD_Y = 0
 ICON_GAP = 1
 SEP_PAD = 1
 # v2.18.2: reserve the widest of the formatter's near-maximal outputs.
-# "99.9 GB/s" and "1023 KB/s" are both 9 characters, but in proportional
-# fonts (Segoe UI) the all-digit "1023 KB/s" renders a couple of pixels
-# wider than "99.9 GB/s" — the decimal point is narrower than a digit.
-# Both candidates are measured and the widest wins, so 1000–1023 KB/s
-# readings can never grow past the reserved field into the ↓/↑ icons
-# (the v2.18.1 single-sample fix left that case marginal by 2–3 px).
-VALUE_SAMPLES = ("99.9 GB/s", "1023 KB/s")
+# v2.18.4: the widest output is actually "1023 MB/s" (63px in Segoe UI), not
+# "1023 KB/s" (59px) or "99.9 GB/s" (58px). The formatter now also drops the
+# decimal once a MB/GB value rounds to 100 ("100 MB/s"), so these three
+# samples bound every string format_speed() can produce.
+VALUE_SAMPLES = ("1023 KB/s", "1023 MB/s", "99.9 GB/s")
 # Padding that used to come free from tk.Label defaults; explicit now that
 # text is measured with font metrics, so the card keeps its old proportions.
 GLYPH_PAD_X = 4
@@ -609,6 +615,15 @@ class Config:
             self.data["theme"] = DEFAULT_THEME
         if not isinstance(self.data.get("adapter"), str):
             self.data["adapter"] = ALL_ADAPTERS
+        # v2.18.4: ping_host/ping_port were never validated; a hand-edited or
+        # corrupted string port crashed SpeedWidget.__init__ on int().
+        host = self.data.get("ping_host", "")
+        self.data["ping_host"] = host.strip() if isinstance(host, str) else ""
+        try:
+            port = int(self.data.get("ping_port", 53))
+        except (TypeError, ValueError):
+            port = 53
+        self.data["ping_port"] = max(1, min(65535, port))
         for flag in ("locked", "show_sysload", "compact", "auto_hide",
                      "snap_edges", "check_updates_on_start"):
             if not isinstance(self.data.get(flag), bool):
@@ -645,8 +660,19 @@ class Config:
         install (version 0) and an upgrade from an older release both land on
         the current schema. New keys are added here as ``elif old_version < N``.
         """
+        # v2.18.4: ``self.data`` starts as a copy of DEFAULT_CONFIG, which
+        # already carries the *current* ui_version. Reading it directly made
+        # every migration a no-op for old config files that predate the key.
+        # Those files have loaded_keys but no "ui_version"; a brand-new install
+        # (no file at all) keeps the current schema and skips migrations.
+        if "ui_version" in self.loaded_keys:
+            raw_version = self.data.get("ui_version", 0)
+        elif self.loaded_keys:
+            raw_version = 0
+        else:
+            raw_version = self.data.get("ui_version", UI_VERSION)
         try:
-            old_version = int(self.data.get("ui_version", 0))
+            old_version = int(raw_version)
         except (TypeError, ValueError):
             old_version = 0
         if old_version >= UI_VERSION:
@@ -776,10 +802,14 @@ class TotalsTracker:
         self.session_down = self.session_up = 0
         self.session_start = time.monotonic()
         today = date.today().isoformat()
-        if config.get("daily_date") != today:
-            config.set("daily_date", today)
-            config.set("daily_down", 0)
-            config.set("daily_up", 0)
+        stored = str(config.get("daily_date", "") or "")
+        # v2.18.4: same rule as add() — only roll over when the calendar
+        # genuinely advanced. A stored date in the future means the clock was
+        # wound back, and zeroing here wiped the day's totals on restart.
+        if stored and today > stored:
+            config.set_many({"daily_date": today, "daily_down": 0, "daily_up": 0}, save=False)
+        elif not stored:
+            config.set("daily_date", today, save=False)
         self.daily_down = int(config.get("daily_down", 0))
         self.daily_up = int(config.get("daily_up", 0))
         self._last_save = time.monotonic()
@@ -896,12 +926,6 @@ class ProcessScanner:
             return
         self._busy = True
         threading.Thread(target=self._scan, daemon=True).start()
-
-    def ranked(self) -> List[Tuple[str, int]]:
-        """Snapshot of (app name, connection count), ranked by count."""
-        with self._lock:
-            return list(zip(self.names,
-                            (self.counts.get(n, 0) for n in self.names)))
 
     def _scan(self) -> None:
         names: List[str] = []
@@ -1379,19 +1403,29 @@ class PingMonitor:
         jitter_res = "--"
         sample_ms = None
         try:
-            for host, port in self._targets:
-                # with-block closes the socket even when connect() times out.
+            for host, port in list(self._targets):
+                # v2.18.4: resolve via getaddrinfo so IPv6 literals and
+                # IPv6-only hostnames work; the old AF_INET-only socket made
+                # any IPv6 target look "offline". with-block closes every
+                # socket even when connect() times out.
                 try:
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                        sock.settimeout(0.75)
-                        t0 = time.perf_counter()
-                        sock.connect((host, port))
-                        diff_ms = (time.perf_counter() - t0) * 1000.0
-                        sample_ms = diff_ms
-                        result = f"{diff_ms:.0f} ms"
-                    break
+                    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
                 except OSError:
                     continue
+                for family, socktype, proto, _canon, sockaddr in infos:
+                    try:
+                        with socket.socket(family, socktype, proto) as sock:
+                            sock.settimeout(0.75)
+                            t0 = time.perf_counter()
+                            sock.connect(sockaddr)
+                            diff_ms = (time.perf_counter() - t0) * 1000.0
+                            sample_ms = diff_ms
+                            result = f"{diff_ms:.0f} ms"
+                    except OSError:
+                        continue
+                    break
+                if sample_ms is not None:
+                    break
         finally:
             with self._lock:
                 if sample_ms is not None:
@@ -1418,6 +1452,26 @@ class PingMonitor:
                 self.jitter_value = jitter_res
                 self._last = time.monotonic()
                 self._busy = False
+
+
+def _focus_force_later(window: tk.Misc, delay_ms: int = 60) -> None:
+    """Focus ``window`` after the event loop settles, safely.
+
+    v2.18.4: the old ``after(60, lambda: self.window.focus_force())`` crashed
+    with AttributeError when the popup was closed before the timer fired
+    (``self.window`` had already been set to None).
+    """
+    def _focus() -> None:
+        try:
+            if window.winfo_exists():
+                window.focus_force()
+        except tk.TclError:
+            pass
+    try:
+        window.after(delay_ms, _focus)
+    except tk.TclError:
+        pass
+
 
 class Tooltip:
     """Hover flyout with live metrics, a mini speed sparkline and net info.
@@ -2022,7 +2076,7 @@ class OpacityPopup:
             w.bind("<Button-3>", lambda _e: self.close())
         self.window.bind("<Escape>", lambda _e: self.close())
         self.window.bind("<FocusOut>", lambda _e: self._maybe_close_on_focus_loss())
-        self.window.after(60, lambda: self.window.focus_force())
+        _focus_force_later(self.window)
 
     def _place(self) -> None:
         if self.window is None:
@@ -2153,7 +2207,7 @@ class UpdateDialog:
                   command=self.close).pack(side="right")
         self.window.bind("<Escape>", lambda _e: self.close())
         self.window.protocol("WM_DELETE_WINDOW", self.close)
-        self.window.after(60, lambda: self.window.focus_force())
+        _focus_force_later(self.window)
         self._center()
 
     def _center(self) -> None:
@@ -2181,11 +2235,13 @@ class UpdateDialog:
 
         def worker() -> None:
             ok = download_update(url, temp_path)
-            if self.widget._closing or self.window is None or not self.window.winfo_exists():
+            if self.widget._closing:
                 return
-            # v2.18.1: this worker used to call window.after() directly from a
-            # non-Tcl thread; tkinter is not thread-safe, and the codebase
-            # already had _safe_after exactly for this hop.
+            # v2.18.1/v2.18.4: hop back to the UI thread through the
+            # widget's thread-safe queue. This worker used to call
+            # window.after() directly and then winfo_exists() — both are Tk
+            # calls and must never run off the main thread; the window
+            # existence check happens inside _after_download on the UI thread.
             self.widget._safe_after(lambda: self._after_download(ok, temp_path))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2298,6 +2354,11 @@ class SpeedWidget:
         self._proc_busy = False
         self.last_down = self.last_up = 0.0
         self._idle_ticks, self._faded, self._closing = 0, False, False
+        self._hovered = False
+        # Worker threads never touch Tk directly: they enqueue callbacks here
+        # and the UI thread drains the queue every UI_QUEUE_POLL_MS.
+        self._ui_queue: "queue.Queue[Tuple[Callable[[], None], int]]" = queue.Queue()
+        self._ui_queue_after_id = None
         self._last_system_sample = 0.0
         self._taskbar_docked = False
         self._current_owner_tray: Any = None
@@ -2375,6 +2436,7 @@ class SpeedWidget:
         # belt-and-braces flush of the daily totals.
         import atexit
         atexit.register(self._atexit_flush)
+        self._ui_queue_after_id = self.root.after(UI_QUEUE_POLL_MS, self._drain_ui_queue)
         self._tick()
         # Dedicated, fast z-order keep-alive. The 1-second _tick is too slow:
         # the secondary taskbar (Shell_SecondaryTrayWnd) re-asserts its topmost
@@ -2813,11 +2875,17 @@ class SpeedWidget:
                                     width - inset, height - inset,
                                     max(2.0, radius - inset),
                                     self._glass_fills(surface_rows))
-        # If we already had shapes, recolor them and delete the new temp ones;
-        # this keeps the z-order stable and avoids the delete/recreate churn.
+        # If we already had shapes, move/recolor them in place and delete the
+        # new temp ones; this keeps the z-order stable and avoids the
+        # delete/recreate churn.
         if self._card_shapes and len(self._card_shapes) == len(outer) + len(inner):
             for old, new in zip(self._card_shapes, outer + inner):
                 try:
+                    # v2.18.4: coordinates must be copied too. Only the fill
+                    # was updated before, so a width-only layout change (e.g.
+                    # toggling Show CPU/RAM) kept the card painted at the old
+                    # width while the window and text moved to the new one.
+                    self.bg_canvas.coords(old, *self.bg_canvas.coords(new))
                     fill = self.bg_canvas.itemcget(new, "fill")
                     self.bg_canvas.itemconfig(old, fill=fill)
                 except tk.TclError:
@@ -2866,11 +2934,16 @@ class SpeedWidget:
             return True
         if not stats:
             return True
+        # v2.18.4: "lo" was matched with startswith(), which also skipped
+        # Windows' classic "Local Area Connection" adapters and reported a
+        # connected machine as offline. Only an exact "lo" (Linux loopback)
+        # or the explicit pseudo-interface prefixes are ignored now.
+        pseudo = ("loopback", "isatap", "teredo")
         for name, entry in stats.items():
             if not getattr(entry, "isup", False):
                 continue
-            low = name.lower()
-            if low.startswith(("loopback", "lo", "isatp", "teredo")):
+            low = name.strip().lower()
+            if low == "lo" or low.startswith("lo:") or low.startswith(pseudo):
                 continue
             return True
         return False
@@ -3067,25 +3140,39 @@ class SpeedWidget:
         """
         current = str(self.config.get("ping_host", ""))
         if current:
-            current = f"{current}:{self.config.get('ping_port', 53)}"
+            if ":" in current:  # bare IPv6 literal needs brackets to be unambiguous
+                current = f"[{current}]:{self.config.get('ping_port', 53)}"
+            else:
+                current = f"{current}:{self.config.get('ping_port', 53)}"
         else:
             current = ""
-        value = simpledialog.askstring("Ping target",
-                                       "Host or host:port (empty = Cloudflare/Google DNS):",
-                                       initialvalue=current, parent=self.root)
+        value = simpledialog.askstring(
+            "Ping target",
+            "Host, host:port or [IPv6]:port (empty = Cloudflare/Google DNS):",
+            initialvalue=current, parent=self.root)
         if value is None:
             return  # cancelled
         value = value.strip()
         host, port = "", 53
         if value:
-            if ":" in value:
-                host, _, port_s = value.rpartition(":")
-                try:
-                    port = int(port_s)
-                except ValueError:
-                    port = 53
+            if value.startswith("["):
+                # [IPv6] or [IPv6]:port
+                end = value.find("]")
+                if end > 1:
+                    host = value[1:end].strip()
+                    rest = value[end + 1:].strip()
+                    if rest.startswith(":") and rest[1:].strip().isdigit():
+                        port = int(rest[1:].strip())
+            elif value.count(":") == 1:
+                # host:port (or a malformed "host:" — keep the default port)
+                h, _, port_s = value.partition(":")
+                host = h.strip()
+                if port_s.strip().isdigit():
+                    port = int(port_s.strip())
             else:
+                # plain hostname, or a bare IPv6 literal (two or more colons)
                 host = value
+        port = max(1, min(65535, port))
         self.config.set_many({"ping_host": host, "ping_port": port}, save=True)
         self.ping.set_target(host, port)
         self.ping.maybe_probe(force=True)
@@ -3111,11 +3198,7 @@ class SpeedWidget:
             self.theme_var.set(key)
         # Recolor cached item colors, then rebuild: the menu bakes its colors
         # at build time, and _relayout recreates every canvas item anyway.
-        self._current_colors.update({
-            "down_icon": FG_DOWN, "up_icon": FG_UP,
-            "down_value": FG_DOWN, "up_value": FG_UP,
-            "cpu_badge": FG_CPU, "ram_badge": FG_RAM,
-        })
+        self._apply_theme_colors()
         self._card_shapes = []          # force a full card repaint
         self._build_menu()
         self._refresh_layout()
@@ -3144,10 +3227,19 @@ class SpeedWidget:
         self.opacity = value
         self.config.set("opacity", self.opacity)
         self._schedule_config_save()
+        # v2.18.4: honour the current fade state instead of unconditionally
+        # un-fading — otherwise changing the slider while auto-hidden set the
+        # alphas back to full while _faded stayed True, so the card never
+        # faded again until the mouse hovered over it.
         try:
-            self.root.attributes("-alpha", 1.0)
-            if self.bg_window is not None:
-                self.bg_window.attributes("-alpha", self._window_alpha())
+            if self._faded:
+                self.root.attributes("-alpha", self._idle_alpha())
+                if self.bg_window is not None:
+                    self.bg_window.attributes("-alpha", self._idle_alpha())
+            else:
+                self.root.attributes("-alpha", 1.0)
+                if self.bg_window is not None:
+                    self.bg_window.attributes("-alpha", self._window_alpha())
         except tk.TclError:
             pass
 
@@ -3167,13 +3259,36 @@ class SpeedWidget:
         self._refresh_labels(self.last_down, self.last_up)
 
     def _safe_after(self, callback: Callable[[], None], delay: int = 0) -> None:
-        """Hop a worker-thread result back onto the Tk loop without racing shutdown."""
+        """Queue a worker-thread result for the Tk loop (thread-safe).
+
+        v2.18.4: this used to call ``self.root.after(...)`` directly from the
+        worker thread. Tk calls from other threads are not safe; the worker
+        now only appends to a plain queue, and ``_drain_ui_queue`` (scheduled
+        on the UI thread) runs the callbacks in the main loop.
+        """
         if self._closing:
             return
-        try:
-            self.root.after(delay, callback)
-        except (tk.TclError, RuntimeError):
-            pass
+        self._ui_queue.put((callback, int(delay)))
+
+    def _drain_ui_queue(self) -> None:
+        """UI-thread pump for callbacks posted by worker threads."""
+        self._ui_queue_after_id = None
+        if self._closing:
+            return
+        while True:
+            try:
+                callback, delay = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if delay > 0:
+                    self.root.after(delay, callback)
+                else:
+                    callback()
+            except Exception:
+                log.debug("queued UI callback failed", exc_info=True)
+        if not self._closing:
+            self._ui_queue_after_id = self.root.after(UI_QUEUE_POLL_MS, self._drain_ui_queue)
 
     def _maybe_check_updates_on_start(self) -> None:
         if not self.config.get("check_updates_on_start", True):
@@ -3254,7 +3369,7 @@ class SpeedWidget:
         win.update_idletasks()
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry(f"+{(sw - win.winfo_width()) // 2}+{(sh - win.winfo_height()) // 2}")
-        win.after(60, lambda: win.focus_force())
+        _focus_force_later(win)
 
     def _window_rect_overlaps(self, x: int, y: int, w: int, h: int,
                               rect: Tuple[int, int, int, int]) -> bool:
@@ -3411,9 +3526,12 @@ class SpeedWidget:
     def _refresh_net_info(self) -> None:
         """Refresh cached local/public IP and Wi-Fi signal (off the UI thread).
 
-        Runs at most every ~30s; public IP is fetched from ipify (best-effort,
-        fails silently to "--"). Wi-Fi signal uses ``netsh wlan`` parsing which
-        is the only dependency-free way to read it on Windows without admin.
+        Runs at most every ~30s and only while the tooltip is visible (or is
+        about to open) — v2.18.4: it used to poll ipify and netsh every 30s
+        for the whole session even if the tooltip was never shown. Public IP
+        comes from ipify (best-effort, fails silently to "--"). Wi-Fi signal
+        uses ``netsh wlan`` parsing which is the only dependency-free way to
+        read it on Windows without admin.
         """
         now = time.monotonic()
         if now - self._net_info_last < 30.0:
@@ -3456,10 +3574,25 @@ class SpeedWidget:
                 out = subprocess.run(["netsh", "wlan", "show", "interfaces"],
                                      capture_output=True, text=True, timeout=4,
                                      creationflags=CREATE_NO_WINDOW)
+                # v2.18.4: netsh output is localized ("Signal" is "سیگنال" on a
+                # Persian Windows), so the old English-only match never found
+                # anything there. Prefer the "signal" label when present,
+                # otherwise accept the only value that is a bare percentage
+                # (the signal line is the only "%"-valued field netsh prints).
+                signal = fallback = ""
                 for line in (out.stdout or "").splitlines():
-                    if "Signal" in line and "%" in line:
-                        info["wifi"] = line.split(":", 1)[1].strip()
+                    label, sep, value = line.partition(":")
+                    if not sep:
+                        continue
+                    value = value.strip()
+                    if "%" not in value:
+                        continue
+                    if "signal" in label.lower():
+                        signal = value
                         break
+                    if re.fullmatch(r"\d+\s*%", value):
+                        fallback = value
+                info["wifi"] = signal or fallback or "--"
             except Exception:
                 info["wifi"] = "--"
         else:
@@ -3761,11 +3894,16 @@ class SpeedWidget:
         self._on_toggle_compact()
 
     def _on_enter(self, _event: "tk.Event") -> None:
+        # v2.18.4: hovering counts as interaction — reset the idle counter so
+        # auto-hide cannot fade the card while the pointer is on it.
+        self._hovered = True
+        self._idle_ticks = 0
         self._cancel_tip_timers()
         self._set_faded(False)
         self._tip_after_id = self.root.after(TOOLTIP_DELAY_MS, self._show_tooltip)
 
     def _on_leave(self, _event: "tk.Event") -> None:
+        self._hovered = False
         self._cancel_tip_timers()
         self._hide_after_id = self.root.after(120, self.tooltip.hide)
 
@@ -3780,9 +3918,17 @@ class SpeedWidget:
     def _show_tooltip(self) -> None:
         # net_connections() is expensive and the tooltip never showed the
         # process list; only the dashboard needs a scan.
+        # v2.18.4: net info (public IP / Wi-Fi) is now refreshed only while
+        # the tooltip is actually being looked at — start a fetch on open.
+        self._refresh_net_info()
         self.tooltip.show(self._tooltip_data(), self.root)
 
     def _tooltip_data(self) -> Dict[str, Any]:
+        # v2.18.4: when "Show CPU / RAM" is off the badges are not sampled
+        # every 3s, so the tooltip used to show the start-up values forever.
+        # Take a fresh sample here whenever the cached one is stale.
+        if time.monotonic() - self._last_system_sample >= SYSTEM_REFRESH_MS / 1000.0:
+            self._update_system_labels()
         cpu_text, ram_text = self.sysload.text_short()
         self.ping.maybe_probe()
         info = self._net_info
@@ -3883,8 +4029,12 @@ class SpeedWidget:
             # v2.14.0: explicit online/offline verdict. v2.16.0: the card
             # stays minimal — the verdict feeds the tooltip/dashboard only.
             self._evaluate_connection()
-            # Refresh local/public IP + Wi-Fi signal lazily (~30s).
-            self._refresh_net_info()
+            # v2.18.4: local/public IP + Wi-Fi signal are only fetched while
+            # the tooltip is visible (every ~30s). Previously the app polled
+            # api.ipify.org and ran netsh every 30s forever, even if the user
+            # never opened the tooltip.
+            if self.tooltip.visible:
+                self._refresh_net_info()
             # Per-process speed sampling — off the UI thread since v2.18.1
             # (the full-table IO scan used to freeze the card every second).
             self._maybe_sample_proc_speed()
@@ -3895,6 +4045,7 @@ class SpeedWidget:
                 self._high_contrast = hc
                 self._card_shapes = []
                 self._draw_card(self._card_w, self._card_h)
+                self._apply_theme_colors()
             self._enforce_position()
             self._raise_windows()
             if self.bg_window is not None and not self._suppress_bg_sync:
@@ -3911,14 +4062,32 @@ class SpeedWidget:
             log.debug("tick housekeeping failed", exc_info=True)
         self._after_id = self.root.after(REFRESH_MS, self._tick)
 
+    def _is_interacting(self) -> bool:
+        """True while the pointer is on the card or one of its popups is open."""
+        if self._hovered or self.tooltip.visible:
+            return True
+        panel = getattr(self, "context_panel", None)
+        if panel is not None:
+            if panel.window is not None:
+                return True
+            dashboard = panel.dashboard
+            if dashboard is not None and dashboard.window is not None:
+                return True
+        popup = getattr(self, "opacity_popup", None)
+        return bool(popup is not None and popup.visible)
+
     def _update_idle_state(self, down: float, up: float) -> None:
         if not self.config.get("auto_hide"): return
-        if max(down, up) < IDLE_BPS:
-            self._idle_ticks += 1
-            if self._idle_ticks >= IDLE_TICKS: self._set_faded(True)
-        else:
+        # v2.18.4: never fade while the user is hovering the card or has a
+        # popup / tooltip open, and reset the counter on interaction so the
+        # full 5 idle ticks have to elapse again afterwards.
+        if self._is_interacting() or max(down, up) >= IDLE_BPS:
             self._idle_ticks = 0
             self._set_faded(False)
+            return
+        self._idle_ticks += 1
+        if self._idle_ticks >= IDLE_TICKS:
+            self._set_faded(True)
 
     def _idle_alpha(self) -> float:
         return max(0.12, round(self.opacity * IDLE_FACTOR, 2))
@@ -3972,14 +4141,48 @@ class SpeedWidget:
             return
         self._enforce_taskbar_dock()
 
+    def _apply_theme_colors(self) -> None:
+        """Refresh the cached text colors for the active theme / High Contrast.
+
+        v2.18.4: in High Contrast mode the card surface is light (#F0F0F0),
+        so the dark theme's light readings had ~1.1-1.5:1 contrast and were
+        unreadable. Text now switches to dark HC colors on that surface.
+        """
+        if self._high_contrast:
+            colors = {
+                "down_icon": HC_TEXT, "up_icon": HC_TEXT,
+                "down_value": HC_TEXT, "up_value": HC_TEXT,
+                "cpu_badge": HC_DIM, "ram_badge": HC_DIM,
+            }
+        else:
+            colors = {
+                "down_icon": FG_DOWN, "up_icon": FG_UP,
+                "down_value": FG_DOWN, "up_value": FG_UP,
+                "cpu_badge": FG_CPU, "ram_badge": FG_RAM,
+            }
+        # Let _set_text do the bookkeeping: pre-updating _current_colors here
+        # would make _set_text believe the color was unchanged and skip the
+        # canvas itemconfig call entirely.
+        for key, color in colors.items():
+            if key in self._current_texts:
+                self._set_text(key, self._current_texts[key], color)
+            else:
+                self._current_colors[key] = color
+        if hasattr(self, "last_down"):
+            self._refresh_labels(self.last_down, self.last_up)
+
     def _refresh_labels(self, down: float, up: float) -> None:
         alert_bps = self._alert_bps
         down_text = format_speed(down)
         up_text = format_speed(up)
+        if self._high_contrast:
+            down_fg, up_fg, alert_fg = HC_TEXT, HC_TEXT, HC_ALERT
+        else:
+            down_fg, up_fg, alert_fg = FG_DOWN, FG_UP, FG_ALERT
         self._set_text("down_value", down_text,
-                       FG_ALERT if alert_bps and down >= alert_bps else FG_DOWN)
+                       alert_fg if alert_bps and down >= alert_bps else down_fg)
         self._set_text("up_value", up_text,
-                       FG_ALERT if alert_bps and up >= alert_bps else FG_UP)
+                       alert_fg if alert_bps and up >= alert_bps else up_fg)
 
     def render_state(self) -> Dict[str, Any]:
         """Return the geometry/opacity contract used by visual regression tests."""
@@ -4001,13 +4204,13 @@ class SpeedWidget:
         self._closing = True
         for handle in (self._after_id, self._tip_after_id, self._hide_after_id,
                        self._flash_after_id, self._save_after_id,
-                       self._zorder_after_id):
+                       self._zorder_after_id, self._ui_queue_after_id):
             if handle is not None:
                 try: self.root.after_cancel(handle)
                 except tk.TclError: pass
         self._after_id = self._tip_after_id = self._hide_after_id = None
         self._flash_after_id = self._save_after_id = None
-        self._zorder_after_id = None
+        self._zorder_after_id = self._ui_queue_after_id = None
         self.tooltip.hide()
         self.context_panel.close()
         self.opacity_popup.close()

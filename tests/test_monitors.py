@@ -206,3 +206,24 @@ class TestTotalsTracker:
         cfg2 = nst.Config(temp_config_path)
         assert cfg2.get("daily_down") == 123
         assert cfg2.get("daily_up") == 456
+
+    def test_init_rolls_over_yesterday(self, temp_config_path):
+        cfg = nst.Config(temp_config_path)
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        cfg.set_many({"daily_date": yesterday, "daily_down": 500, "daily_up": 300}, save=True)
+        tt = nst.TotalsTracker(cfg)
+        assert tt.daily_down == 0
+        assert tt.daily_up == 0
+        assert cfg.get("daily_date") == date.today().isoformat()
+
+    def test_init_keeps_totals_when_clock_rolled_back(self, temp_config_path):
+        # v2.18.4: __init__ used to zero the totals whenever the stored date
+        # differed from today — including a stored date in the future (clock
+        # wound backwards), contradicting add()'s documented behaviour.
+        cfg = nst.Config(temp_config_path)
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        cfg.set_many({"daily_date": tomorrow, "daily_down": 500, "daily_up": 300}, save=True)
+        tt = nst.TotalsTracker(cfg)
+        assert tt.daily_down == 500
+        assert tt.daily_up == 300
+        assert cfg.get("daily_date") == tomorrow

@@ -13,8 +13,8 @@ set "ICON=assets\icon.ico"
 set "PNG=assets\icon.png"
 set "VERSION_FILE=VERSION"
 set "SPEC_FILE=netspeedtray.spec"
-rem v2.18.3: fallback was a stale 2.7.0; now tracks the last shipped version.
-set "VERSION=2.18.3"
+rem v2.18.4: VERSION is the single source of truth for the build — no
+rem hard-coded version fallbacks here (they went stale on every release).
 
 if not exist "%SCRIPT%" (
     echo ERROR: %SCRIPT% was not found. Run this file from the project root.
@@ -23,11 +23,18 @@ if not exist "%SCRIPT%" (
 )
 
 rem --- Read version from VERSION file (single line, robust to CRLF) ---------
-set "VERSION=2.18.3"
-if exist "%VERSION_FILE%" (
-    for /f "usebackq delims=" %%a in ("%VERSION_FILE%") do set "VERSION=%%a"
+if not exist "%VERSION_FILE%" (
+    echo ERROR: %VERSION_FILE% was not found. Run this file from the project root.
+    pause
+    exit /b 1
 )
-if "!VERSION!"=="" set "VERSION=2.18.3"
+set "VERSION="
+for /f "usebackq delims=" %%a in ("%VERSION_FILE%") do if not defined VERSION set "VERSION=%%a"
+if not defined VERSION (
+    echo ERROR: %VERSION_FILE% is empty.
+    pause
+    exit /b 1
+)
 
 echo Building %APPNAME% v%VERSION%
 echo.

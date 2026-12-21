@@ -28,18 +28,22 @@ ICON_ICO = os.path.join(PROJECT_ROOT, 'assets', 'icon.ico')
 ICON_PNG = os.path.join(PROJECT_ROOT, 'assets', 'icon.png')
 VERSION_PATH = os.path.join(PROJECT_ROOT, 'VERSION')
 
-FALLBACK_VERSION = '2.18.3'
-
 
 def _read_version():
-    """Read the version string from the VERSION file, with a safe fallback."""
+    """Read the version string from the VERSION file.
+
+    v2.18.4: VERSION is the single source of truth — the old hard-coded
+    FALLBACK_VERSION (and a second literal on the EXE(...) call) had to be
+    bumped by hand on every release and silently went stale when forgotten.
+    A missing/empty VERSION now fails the build with a clear message.
+    """
     try:
         with open(VERSION_PATH, 'r', encoding='utf-8') as fh:
             ver = fh.read().strip()
-    except OSError:
-        ver = FALLBACK_VERSION
+    except OSError as exc:
+        raise SystemExit(f"NetSpeedTray build: cannot read VERSION at {VERSION_PATH}: {exc}")
     if not ver:
-        ver = FALLBACK_VERSION
+        raise SystemExit(f"NetSpeedTray build: VERSION at {VERSION_PATH} is empty")
     return ver
 
 
@@ -100,8 +104,8 @@ try:
     )
     with os.fdopen(_vfd, 'w', encoding='utf-8') as fh:
         fh.write(version_info_text)
-except OSError:
-    version_file = ''
+except OSError as exc:
+    raise SystemExit(f"NetSpeedTray build: cannot write version-info file: {exc}")
 
 # ---------------------------------------------------------------------------
 # Datas / hidden imports / excludes
@@ -162,8 +166,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=ICON_ICO if os.path.exists(ICON_ICO) else None,
-    # version_file is the path to the generated version-info text. The literal
-    # '2.18.3' below is the fallback used if version_file could not be created
-    # (kept in sync with FALLBACK_VERSION above; was a stale '2.7.0' before).
-    version=version_file if version_file else '2.18.3',
+    # version_file is the path to the generated version-info text (built from
+    # VERSION above; no hard-coded fallback literal any more).
+    version=version_file,
 )

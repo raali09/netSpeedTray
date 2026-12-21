@@ -41,6 +41,46 @@ class TestFormatSpeed:
         # 100 * 1024**3 bytes/s -> exactly 100 GB/s
         assert nst.format_speed(100 * 1024 ** 3) == "100 GB/s"
 
+    def test_format_speed_rounds_to_100_without_decimal(self):
+        # v2.18.4: 99.95-99.99 used to render as "100.0 MB/s" (10 chars, wider
+        # than the card's reserved field) instead of dropping the decimal.
+        assert nst.format_speed(99.96 * 1024 ** 2) == "100 MB/s"
+        assert nst.format_speed(99.96 * 1024 ** 3) == "100 GB/s"
+        assert nst.format_speed(1023.4 * 1024 ** 2) == "1023 MB/s"
+        assert nst.format_speed(99.94 * 1024 ** 2) == "99.9 MB/s"
+
+    def test_format_speed_never_exceeds_reserved_width(self):
+        # Every string the formatter can emit must fit the width reserved by
+        # the card (VALUE_SAMPLES). Sweep all unit boundaries and rounding edges.
+        longest = max(len(s) for s in nst.VALUE_SAMPLES)
+        mults = (0.0, 0.4, 0.5, 0.9, 1.0, 9.9, 9.95, 9.99, 50.0, 99.9, 99.94,
+                 99.95, 99.96, 99.99, 100.0, 999.4, 999.9, 1023.0, 1023.4,
+                 1023.49, 1023.5, 1023.6, 1023.94, 1023.95, 1023.96)
+        for base in (1024, 1024 ** 2, 1024 ** 3):
+            for mult in mults:
+                text = nst.format_speed(mult * base)
+                assert len(text) <= longest, f"{mult * base} -> {text!r}"
+
+    def test_value_samples_include_widest_output(self):
+        assert "1023 MB/s" in nst.VALUE_SAMPLES
+
+
+class TestFormatSpeedLive:
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            (120, "0.1 KB/s"),
+            (235000, "229.5 KB/s"),
+            (2350000, "2.2 MB/s"),
+            (99.96 * 1024 ** 2, "100 MB/s"),
+            (1023.4 * 1024 ** 2, "1023 MB/s"),
+            (99.94 * 1024 ** 2, "99.9 MB/s"),
+            (99.96 * 1024 ** 3, "100 GB/s"),
+        ],
+    )
+    def test_format_speed_live(self, value, expected):
+        assert nst.format_speed_live(value) == expected
+
 
 # --- format_bytes -----------------------------------------------------------
 class TestFormatBytes:

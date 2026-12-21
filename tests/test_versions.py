@@ -76,3 +76,49 @@ class TestUpdateCheckerIsNewer:
         # Cross-check: is_newer == (compare_versions > 0)
         for latest, current, sign in VERSION_PAIRS:
             assert nst.UpdateChecker.is_newer(latest, current) == (sign > 0)
+
+
+# ---------------------------------------------------------------------------
+# Single source of truth for the version string
+# ---------------------------------------------------------------------------
+import os  # noqa: E402
+
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+def _read(*parts: str) -> str:
+    with open(os.path.join(_ROOT, *parts), "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+class TestVersionConsistency:
+    """VERSION is the single source of truth (v2.18.4).
+
+    The version used to be duplicated as hard-coded literals in the app
+    fallback, the PyInstaller spec (twice), build_exe.bat (twice) and
+    version_info.txt, all of which had to be bumped by hand on every release.
+    """
+
+    def _version(self) -> str:
+        return _read("VERSION").strip()
+
+    def test_app_version_matches_version_file(self):
+        assert nst.APP_VERSION == self._version()
+
+    def test_app_source_fallback_matches_version_file(self):
+        src = _read("src", "netspeedtray.py")
+        assert f'return "{self._version()}"' in src
+
+    def test_version_info_txt_matches_version_file(self):
+        parts = [int(p) for p in self._version().split(".")]
+        parts = (parts + [0, 0, 0, 0])[:4]
+        txt = _read("version_info.txt")
+        assert f"filevers=({parts[0]}, {parts[1]}, {parts[2]}, {parts[3]})" in txt
+        assert f"prodvers=({parts[0]}, {parts[1]}, {parts[2]}, {parts[3]})" in txt
+
+    def test_build_scripts_do_not_hardcode_version(self):
+        version = self._version()
+        for name in ("build_exe.bat", "netspeedtray.spec"):
+            assert version not in _read(name), (
+                f"{name} hard-codes the version {version!r}; read VERSION instead"
+            )

@@ -103,6 +103,28 @@ class TestConfigSanitize:
         for key, value in nst.DEFAULT_CONFIG.items():
             assert cfg.get(key) == value
 
+    def test_bad_ping_port_and_host_are_sanitized(self, temp_config_path):
+        # v2.18.4: a non-numeric ping_port used to crash SpeedWidget.__init__
+        # with ValueError on int(); a non-string host was never validated.
+        with open(temp_config_path, "w", encoding="utf-8") as fh:
+            json.dump({"ping_port": "abc", "ping_host": 123}, fh)
+        cfg = nst.Config(temp_config_path)
+        assert cfg.get("ping_port") == 53
+        assert cfg.get("ping_host") == ""
+
+    def test_ping_port_is_clamped(self, temp_config_path):
+        with open(temp_config_path, "w", encoding="utf-8") as fh:
+            json.dump({"ping_port": 70000}, fh)
+        assert nst.Config(temp_config_path).get("ping_port") == 65535
+        with open(temp_config_path, "w", encoding="utf-8") as fh:
+            json.dump({"ping_port": -5}, fh)
+        assert nst.Config(temp_config_path).get("ping_port") == 1
+
+    def test_ping_host_is_stripped(self, temp_config_path):
+        with open(temp_config_path, "w", encoding="utf-8") as fh:
+            json.dump({"ping_host": "  1.1.1.1  "}, fh)
+        assert nst.Config(temp_config_path).get("ping_host") == "1.1.1.1"
+
 
 class TestConfigSetMany:
     def test_writes_multiple_keys_in_one_save(self, temp_config_path, monkeypatch):
@@ -212,3 +234,24 @@ class TestConfigMigrate:
         cfg.migrate()
         assert cfg.get("corner_radius") == "pill"
         assert cfg.get("ui_version") == nst.UI_VERSION
+
+    def test_migrate_runs_for_old_config_without_ui_version(self, temp_config_path):
+        # v2.18.4 regression: a pre-ui_version config file has the key missing
+        # from loaded_keys while data already carries DEFAULT_CONFIG's current
+        # UI_VERSION, so migrate() returned early and never persisted anything.
+        with open(temp_config_path, "w", encoding="utf-8") as fh:
+            json.dump({"x": 10, "y": 20, "show_graph": True}, fh)
+        cfg = nst.Config(temp_config_path)
+        assert "ui_version" not in cfg.loaded_keys
+        cfg.migrate()
+        assert cfg.get("ui_version") == nst.UI_VERSION
+        with open(temp_config_path, "r", encoding="utf-8") as fh:
+            on_disk = json.load(fh)
+        assert on_disk["ui_version"] == nst.UI_VERSION
+        assert "show_graph" not in on_disk
+        assert on_disk["x"] == 10
+
+    def test_migrate_does_not_write_on_fresh_install(self, temp_config_path):
+        cfg = nst.Config(temp_config_path)
+        cfg.migrate()
+        assert not os.path.exists(temp_config_path)

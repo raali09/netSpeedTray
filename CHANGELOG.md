@@ -4,6 +4,73 @@ All notable changes to NetSpeedTray are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+A full code-review pass: every confirmed defect from the review is fixed and
+covered by new tests (131 total, up from 96).
+
+### Fixed
+- **Card background stuck at the old width after toggling Show CPU / RAM** —
+  `_draw_card()` reused its canvas shapes by recoloring them but never
+  copied the new coordinates, so a width-only layout change left the glass
+  card/border painted at the previous width (window 142px, background 80px).
+  Shapes are now moved and recolored in place.
+- **High-Contrast card was unreadable** — the HC surface is light (`#F0F0F0`)
+  while the readings kept the dark theme's light colors (1.05–1.55:1
+  contrast). HC mode now switches the text to dark colors (`HC_TEXT`,
+  `HC_DIM`, `HC_ALERT`); switching HC or theme live re-applies them.
+- **False OFFLINE for "Local Area Connection" adapters** — `_link_up()`
+  skipped every interface whose name starts with `"lo"`. Only an exact
+  `lo` / `lo:` or the explicit loopback/ISATAP/Teredo pseudo-interfaces are
+  ignored now.
+- **Auto-hide faded the card while it was being used** — the idle counter
+  was not reset on hover and popups were ignored, so the card faded under
+  the pointer with the tooltip open. Hovering, the tooltip, the context
+  panel, the app dashboard and the transparency popup now all count as
+  interaction and reset the idle timer.
+- **Transparency slider broke the auto-hide state** — changing opacity while
+  faded restored full alpha while `_faded` stayed `True`, so the card never
+  faded again. `set_opacity()` now re-applies the current fade state.
+- **Speed text overflowed into the CPU/RAM badges** — `format_speed()`
+  emitted `"100.0 MB/s"` (67px) for 99.95–99.99 MB/s, wider than the 59px
+  reserved field (`"1023 MB/s"` is also 63px). MB/GB values that round to
+  100 now drop the decimal (`"100 MB/s"`), `VALUE_SAMPLES` includes
+  `"1023 MB/s"`, and a sweep test asserts no formatter output exceeds the
+  reserved width. `format_speed_live()` got the same rounding fix.
+- **Tk calls from worker threads** — the update download worker called
+  `window.winfo_exists()` off the UI thread, and `_safe_after()` called
+  `root.after()` directly. Worker results now go through a
+  `queue.Queue` drained on the UI thread every 100 ms.
+- **Unsanitized `ping_port` / `ping_host`** — a non-numeric port in
+  `config.json` crashed `SpeedWidget.__init__` with `ValueError`; both keys
+  are now validated and the port clamped to 1–65535.
+- **Network info polled forever** — public IP (ipify) and `netsh wlan` ran
+  every 30 s for the whole session even if the tooltip was never opened.
+  They are now fetched only while the tooltip is visible (or about to open).
+  Wi-Fi signal parsing no longer depends on the English word "Signal", so
+  localized Windows versions (e.g. Persian) work too.
+- **`Config.migrate()` never ran for configs without `ui_version`** — the
+  loaded data already carried `DEFAULT_CONFIG`'s current `UI_VERSION`, so
+  the version check returned early. Such files now migrate from version 0
+  and are persisted; fresh installs still skip migration.
+- **`TotalsTracker.__init__` wiped daily totals on clock rollback** — it now
+  follows the same "only roll over when the date advanced" rule as `add()`.
+- **Stale CPU/RAM in the tooltip** — with "Show CPU / RAM" off the tooltip
+  showed the start-up sample; it now takes a fresh sample when stale.
+- **IPv6 / bracketed ping targets** — `[::1]:53` and bare IPv6 literals are
+  parsed correctly, and `PingMonitor` resolves targets via `getaddrinfo()`
+  (tries every returned address family) instead of IPv4-only sockets.
+- **`after(60, lambda: self.window.focus_force())` crashes** — if the popup
+  closed before the timer fired, the lambda raised `AttributeError` because
+  `self.window` was already `None`; replaced by `_focus_force_later()`.
+- **Version string duplication** — `build_exe.bat` and `netspeedtray.spec`
+  no longer hard-code the version (they fail with a clear message if
+  `VERSION` is missing); a test keeps `VERSION`, the app fallback and
+  `version_info.txt` in sync.
+- **Dead code removed** — unused `format_bytes_compact()` and
+  `ProcessScanner.ranked()`.
+- **`.github/` restored** in the working tree (CI + release workflows).
+
 ## [2.18.3] - 2026-10-18
 
 The "Release Pipeline" maintenance release — no application changes, but
