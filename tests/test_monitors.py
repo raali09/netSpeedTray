@@ -114,6 +114,33 @@ class TestSpeedMonitorSample:
         assert dbytes == 100
         assert ubytes == 200
 
+    def test_all_adapters_excludes_loopback(self, monkeypatch):
+        """'All adapters' sums per-NIC counters and skips loopback interfaces."""
+
+        class C:
+            def __init__(self, r, s):
+                self.bytes_recv = r
+                self.bytes_sent = s
+
+        per_nic = {
+            "Ethernet": C(1000, 500),
+            "Wi-Fi": C(200, 100),
+            "Loopback Pseudo-Interface 1": C(9999, 9999),
+            "lo": C(5000, 5000),
+        }
+        monkeypatch.setattr(
+            nst.psutil, "net_io_counters", lambda pernic=False: per_nic if pernic else C(1, 1)
+        )
+        clock = _FakeClock(start=10.0)
+        monkeypatch.setattr(nst.time, "monotonic", clock.monotonic)
+
+        sm = nst.SpeedMonitor()
+        per_nic["Ethernet"] = C(1500, 700)
+        clock.advance(1.0)
+        _down, _up, dbytes, ubytes = sm.sample()
+        assert dbytes == 500
+        assert ubytes == 200
+
 
 # ===========================================================================
 # TotalsTracker

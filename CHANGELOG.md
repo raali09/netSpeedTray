@@ -4,6 +4,76 @@ All notable changes to NetSpeedTray are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Reliability / refactor pass over `src/netspeedtray.py` (no feature removed).
+
+### Fixed — Autostart & startup
+- **Early logging + guarded imports** — `setup_logging()` now runs at import
+  time, before `tkinter`, `psutil` and `net_speed.utils` are imported. A
+  failed import under `pythonw.exe` (no console) is logged and shown in a
+  `MessageBoxW` dialog instead of dying silently.
+- **Autostart registry** — `set_autostart()` uses `winreg.CreateKeyEx` for
+  `HKCU\...\Run`; `_clear_startup_approved_block()` deletes the StartupApproved
+  value or writes the enabled `REG_BINARY` header (`0x02` + 11 zero bytes);
+  `is_autostart_enabled()` / `ensure_autostart_healthy()` verify that every
+  registered path exists *and* matches the current `autostart_command()`,
+  repairing stale entries (moved exe / renamed script). Microsoft Store
+  (`WindowsApps`) Python aliases are tolerated and logged.
+- **Elevated builds** — Windows skips `HKCU\Run` entries whose target needs
+  elevation. When the process is elevated (`IsUserAnAdmin`), autostart is
+  registered as an `ONLOGON` scheduled task with `/RL HIGHEST` via `schtasks`
+  (and the Run value is removed); diagnostics report the elevation state and
+  task presence.
+- **Single-instance mutex** — `claim_single_instance()` now uses
+  `ctypes.WinDLL("kernel32", use_last_error=True)` + `ctypes.get_last_error()`.
+
+### Fixed — Z-order, taskbar & DPI
+- **`SetWindowPos` z-order inversion** — `_raise_windows()` no longer inserts
+  the card *behind* the taskbar handle (`hWndInsertAfter = taskbar`); the root
+  layer is pinned at `HWND_TOPMOST` and the background layer is placed
+  directly behind the root (`SetWindowPos(bg, root, ...)`). Ownership of the
+  taskbar keeps both layers above it. `SWP_SHOWWINDOW` was removed from
+  periodic raises so they cannot race visibility changes.
+- **Startup / Explorer readiness** — `taskbar_entries()` only returns live,
+  visible (`IsWindowVisible`) taskbar windows, and `_bind_to_taskbar_owner()`
+  skips invalid handles so early-logon or restarted Explorer is picked up on
+  the next tick. `_apply_toolwindow_style()` applies the ex-style in place
+  (`SWP_FRAMECHANGED`) instead of `withdraw()` + `after(10, deiconify)`.
+- **Per-monitor DPI** — `dpi_scale()` prefers `user32.GetDpiForWindow(hwnd)`
+  (falling back to `winfo_fpixels("1i")`), so `_measure_layout()` and
+  `_on_configure()` see real per-monitor DPI changes.
+
+### Fixed — Tooltip, sparkline & monitoring
+- **Sparkline first render** — `_draw_sparkline()` calls `update_idletasks()`
+  and treats `winfo_width()/height() <= 1` (unmapped canvas) as the nominal
+  `SPARKLINE_WIDTH/HEIGHT`.
+- **No idle background work** — `ping.maybe_probe()`, `_refresh_net_info()`,
+  `scanner.maybe_scan()` and `_sample_proc_speed()` only run while the tooltip
+  is visible; opening the tooltip triggers an immediate refresh.
+- **Public IP is opt-in** — new `show_public_ip` config flag (default `False`,
+  toggle row "Show public IP (ipify)" in the right-click panel). ipify is
+  never contacted unless enabled.
+- **Localized Wi-Fi signal** — `netsh wlan show interfaces` parsing no longer
+  depends on the English word "Signal"; it falls back to the only bare
+  percentage value in the output.
+
+### Fixed — Config, adapters, updater & shutdown
+- **"All adapters" double counting** — `SpeedMonitor._read_counters()` sums
+  per-NIC counters and skips loopback interfaces (falling back to the
+  aggregate counter when per-NIC data is unavailable).
+- **Updater** — `install_update()` retries the `rename` of the running exe
+  (up to 10 attempts) before copying, and relaunches the old exe if the
+  rename never succeeds.
+- **Shutdown/logoff flush** — the Tk root window procedure is subclassed to
+  flush daily totals + config synchronously on `WM_QUERYENDSESSION` /
+  `WM_ENDSESSION` (in addition to the periodic, `quit()` and `atexit` flushes).
+
+### Tests
+- 143 tests (up from 131): loopback exclusion, `show_public_ip` opt-in,
+  localized netsh parsing, autostart command parsing/staleness helpers and
+  sparkline first-render fallback.
+
 ## [2.18.5] - 2026-12-21
 
 The "Clean Rewrite" release — `src/netspeedtray.py` was restructured and the

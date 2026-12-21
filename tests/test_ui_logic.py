@@ -172,3 +172,143 @@ class TestPingMonitorProbe:
         for _ in range(nst.OFFLINE_CONFIRM_ROUNDS):
             pm._probe()
         assert pm.value == "offline"
+
+
+# ---------------------------------------------------------------------------
+# Autostart helpers (command parsing / staleness detection)
+# ---------------------------------------------------------------------------
+class TestAutostartHelpers:
+    def test_command_paths_parses_quoted_and_bare(self):
+        assert nst._command_paths('"C://a b//pythonw.exe" "C://x y//app.py"') == [
+            "C://a b//pythonw.exe",
+            "C://x y//app.py",
+        ]
+        assert nst._command_paths("C://app//NetSpeedTray.exe") == [
+            "C://app//NetSpeedTray.exe"
+        ]
+        assert nst._command_paths("") == []
+
+    def test_matches_current_accepts_current_command(self, monkeypatch):
+        monkeypatch.setattr(
+            nst, "autostart_command", lambda: '"C://Apps//NetSpeedTray.exe"'
+        )
+        assert nst._autostart_matches_current('"c://apps//netspeedtray.exe"') is True
+        assert nst._autostart_matches_current('"D://Old//NetSpeedTray.exe"') is False
+
+    def test_target_exists_checks_every_registered_path(self, tmp_path):
+        exe = tmp_path / "pythonw.exe"
+        script = tmp_path / "app.py"
+        exe.write_text("")
+        script.write_text("")
+        cmd = f'"{exe}" "{script}"'
+        assert nst._autostart_target_exists(cmd) is True
+        script.unlink()
+        assert nst._autostart_target_exists(cmd) is False
+
+    def test_windows_store_alias_is_tolerated(self):
+        alias = (
+            '"C://Program Files//WindowsApps//'
+            'PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0//pythonw.exe"'
+        )
+        assert nst._autostart_target_exists(alias) is True
+        # ...but a missing script next to it is still reported as stale.
+        assert nst._autostart_target_exists(alias + ' "C://missing//app.py"') is False
+
+    def test_is_elevated_returns_bool(self):
+        assert isinstance(nst.is_elevated(), bool)
+
+    def test_startup_enabled_header_is_12_bytes(self):
+        assert nst.STARTUP_ENABLED_HEADER == b"\x02" + b"\x00" * 11
+
+
+# ---------------------------------------------------------------------------
+# Network info worker (public-IP opt-in, localized netsh parsing)
+# ---------------------------------------------------------------------------
+class _FakeNetInfoWidget:
+    def __init__(self):
+        self._net_info = {}
+        self._net_info_busy = True
+
+
+class TestFetchNetInfo:
+    def test_public_ip_lookup_is_opt_in(self, monkeypatch):
+        called = []
+        monkeypatch.setattr(
+            nst.urllib.request, "urlopen", lambda *a, **k: called.append(1)
+        )
+        monkeypatch.setattr(nst.psutil, "net_if_addrs", lambda: {})
+        monkeypatch.setattr(
+            nst.subprocess,
+            "run",
+            lambda *a, **k: types.SimpleNamespace(stdout=""),
+        )
+        fake = _FakeNetInfoWidget()
+        nst.SpeedWidget._fetch_net_info(fake, nst.ALL_ADAPTERS, False)
+        assert called == [], "ipify must not be contacted unless show_public_ip is on"
+        assert fake._net_info["public_ip"] == "--"
+        assert fake._net_info_busy is False
+
+    def test_wifi_signal_parsed_without_english_keyword(self, monkeypatch):
+        monkeypatch.setattr(nst.psutil, "net_if_addrs", lambda: {})
+        english = (
+            "    Name                   : Wi-Fi\r\n"
+            "    State                  : connected\r\n"
+            "    Signal                 : 87%\r\n"
+        )
+        localized = (
+            "    نام                    : Wi-Fi\r\n"
+            "    وضعیت                  : متصل\r\n"
+            "    سیگنال                 : 73%\r\n"
+        )
+        for output, expected in ((english, "87%"), (localized, "73%")):
+            monkeypatch.setattr(
+                nst.subprocess,
+                "run",
+                lambda *a, _o=output, **k: types.SimpleNamespace(stdout=_o),
+            )
+            fake = _FakeNetInfoWidget()
+            nst.SpeedWidget._fetch_net_info(fake, nst.ALL_ADAPTERS, False)
+            assert fake._net_info["wifi"] == expected
+
+
+# ---------------------------------------------------------------------------
+# Tooltip sparkline: first render before the canvas has been laid out
+# ---------------------------------------------------------------------------
+class _FakeSparkCanvas:
+    def __init__(self):
+        self.lines = []
+
+    def delete(self, _tag):
+        self.lines.clear()
+
+    def update_idletasks(self):
+        pass
+
+    def winfo_width(self):
+        return 1  # Tk reports 1x1 for a not-yet-mapped canvas
+
+    def winfo_height(self):
+        return 1
+
+    def create_line(self, pts, **kwargs):
+        self.lines.append((list(pts), kwargs))
+
+
+class _FakeParent:
+    def winfo_id(self):
+        raise RuntimeError("no hwnd")
+
+    def winfo_fpixels(self, _unit):
+        raise RuntimeError("no tk")
+
+
+class TestSparklineFirstRender:
+    def test_unmapped_canvas_uses_nominal_size(self):
+        tip = nst.Tooltip(_FakeParent())
+        canvas = _FakeSparkCanvas()
+        tip.spark_canvas = canvas
+        tip._draw_sparkline(([0.0, 100.0, 50.0], [0.0, 10.0, 20.0]))
+        assert len(canvas.lines) == 2
+        xs = [pt[0] for pt in canvas.lines[0][0]]
+        assert max(xs) == nst.SPARKLINE_WIDTH
+        assert min(xs) == 0.0

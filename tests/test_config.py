@@ -125,6 +125,15 @@ class TestConfigSanitize:
             json.dump({"ping_host": "  1.1.1.1  "}, fh)
         assert nst.Config(temp_config_path).get("ping_host") == "1.1.1.1"
 
+    def test_show_public_ip_defaults_off(self, temp_config_path):
+        # Public-IP lookup (api.ipify.org) is opt-in.
+        assert nst.Config(temp_config_path).get("show_public_ip") is False
+
+    def test_show_public_ip_coerced_to_bool(self, temp_config_path):
+        with open(temp_config_path, "w", encoding="utf-8") as fh:
+            json.dump({"show_public_ip": "yes"}, fh)
+        assert nst.Config(temp_config_path).get("show_public_ip") is False
+
 
 class TestConfigSetMany:
     def test_writes_multiple_keys_in_one_save(self, temp_config_path, monkeypatch):

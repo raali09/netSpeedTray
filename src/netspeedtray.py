@@ -9,32 +9,99 @@ import json
 import logging
 import os
 import queue
+import re
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import tkinter as tk
-import tkinter.font as tkfont
-from tkinter import simpledialog
 import traceback
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 import urllib.error
 import urllib.request
 import webbrowser
 
+APP_NAME = "NetSpeedTray"
+DEVELOPER_LINE = "Design and Developer: Ali Rahmani  (github.com/raali09)"
+GITHUB_REPO = "raali09/NetSpeedTray"
+GITHUB_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME
+)
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+UPDATER_DIR = os.path.join(CONFIG_DIR, "updater")
+LOG_PATH = os.path.join(CONFIG_DIR, "netspeedtray.log")
+
+log = logging.getLogger(APP_NAME)
+
+
+def setup_logging() -> None:
+    """INFO by default (captures launch sentinel); NETSPEEDTRAY_DEBUG=1 for DEBUG.
+
+    Called as early as possible — at import time, before the third-party
+    imports below — so that a failure under pythonw.exe (no console, CWD
+    often C:\\Windows\\System32 at logon) still leaves a log line behind.
+    """
+    if log.handlers:
+        return
+    log.setLevel(
+        logging.DEBUG if os.environ.get("NETSPEEDTRAY_DEBUG") else logging.INFO
+    )
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 512 * 1024:
+            os.replace(LOG_PATH, LOG_PATH + ".old")
+        handler: logging.Handler = logging.FileHandler(LOG_PATH, encoding="utf-8")
+    except OSError:
+        handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+
+
+def _show_fatal_error(message: str) -> None:
+    """Best-effort error dialog + stderr print for windowed (no-console) builds."""
+    try:
+        # 0x10 == MB_ICONERROR; the named constant is defined further down.
+        ctypes.windll.user32.MessageBoxW(0, message, APP_NAME, 0x10)
+    except Exception:
+        pass
+    try:
+        if sys.stderr is not None:
+            print(message, file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _fail_import(module: str, exc: BaseException, hint: str = "") -> None:
+    """Log, show a dialog and exit when a required module cannot be imported."""
+    message = f"{APP_NAME} could not start: failed to import {module}.\n\n{exc}"
+    if hint:
+        message += f"\n\n{hint}"
+    log.critical("import failed for %s: %s", module, exc, exc_info=True)
+    _show_fatal_error(message)
+    raise SystemExit(1)
+
+
+# Logging must be live before any non-stdlib import: under pythonw.exe an
+# ImportError at module import time used to kill the process silently.
+setup_logging()
+
+try:
+    import tkinter as tk
+    import tkinter.font as tkfont
+    from tkinter import simpledialog
+except Exception as _exc:  # pragma: no cover - depends on the Python build
+    _fail_import(
+        "tkinter", _exc, "Reinstall Python with the 'tcl/tk and IDLE' option enabled."
+    )
+
 try:
     import psutil
-except ImportError:
-    _MSG = "psutil is required.\n\nInstall it with:\n    pip install psutil"
-    try:
-        # 0x10 == MB_ICONERROR. The named constant is defined later in the
-        # module, so the literal is used here (this runs at import time).
-        ctypes.windll.user32.MessageBoxW(0, _MSG, "NetSpeedTray", 0x10)
-    except Exception:
-        print(_MSG, file=sys.stderr)
-    raise SystemExit(1)
+except ImportError as _exc:
+    _fail_import("psutil", _exc, "Install it with:\n    pip install psutil")
 
 try:
     from net_speed.utils import (
@@ -47,26 +114,16 @@ try:
         compare_versions,
     )
 except ImportError as _exc:
-    _MSG = (
-        "Required package 'net_speed.utils' could not be imported.\n\n"
-        f"Details: {_exc}"
+    _fail_import(
+        "net_speed.utils",
+        _exc,
+        "Run NetSpeedTray from the project folder (src/ must contain net_speed/).",
     )
-    try:
-        ctypes.windll.user32.MessageBoxW(0, _MSG, "NetSpeedTray", 0x10)
-    except Exception:
-        print(_MSG, file=sys.stderr)
-    raise SystemExit(1)
 
 try:
     import winreg
 except ImportError:
     winreg = None
-
-APP_NAME = "NetSpeedTray"
-DEVELOPER_LINE = "Design and Developer: Ali Rahmani  (github.com/raali09)"
-GITHUB_REPO = "raali09/NetSpeedTray"
-GITHUB_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 
 
 def _read_version() -> str:
@@ -147,7 +204,25 @@ TEXT_SHADOW_OFFSET = 1
 
 
 def dpi_scale(widget: tk.Misc) -> float:
-    """Return effective DPI scaling factor for a widget (1.0 at 96 DPI)."""
+    """Return effective DPI scaling factor for a widget (1.0 at 96 DPI).
+
+    Prefers ``user32.GetDpiForWindow(hwnd)`` (Windows 10 1607+) so the real
+    per-monitor DPI of the window is used — Tk's ``winfo_fpixels("1i")`` can
+    lag behind when the widget is moved to a monitor with a different scale.
+    Falls back to Tk on older Windows or if the call fails.
+    """
+    u = user32()
+    if u is not None:
+        try:
+            get_dpi = getattr(u, "GetDpiForWindow", None)
+            if get_dpi is not None:
+                hwnd = int(widget.winfo_id())
+                parent = u.GetParent(hwnd)
+                dpi = int(get_dpi(parent or hwnd))
+                if dpi > 0:
+                    return max(1.0, dpi / 96.0)
+        except Exception:
+            pass
     try:
         return max(1.0, float(widget.winfo_fpixels("1i")) / 96.0)
     except Exception:
@@ -263,13 +338,15 @@ GLYPH_PAD_Y = 4
 # Win32 constants
 GWL_EXSTYLE = -20
 GWLP_HWNDPARENT = -8
+GWLP_WNDPROC = -4
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 MONITOR_DEFAULTTONEAREST = 2
 SWP_NOACTIVATE = 0x0010
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
-SWP_SHOWWINDOW = 0x0040
+SWP_NOZORDER = 0x0004
+SWP_FRAMECHANGED = 0x0020
 HWND_TOPMOST = -1
 CREATE_NO_WINDOW = 0x08000000
 MB_ICONERROR = 0x00000010
@@ -283,10 +360,9 @@ COLOR_WINDOW = 5
 COLOR_WINDOWFRAME = 6
 COLOR_WINDOWTEXT = 8
 COLOR_HIGHLIGHT = 13
+WM_QUERYENDSESSION = 0x0011
+WM_ENDSESSION = 0x0016
 
-CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
-CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
-UPDATER_DIR = os.path.join(CONFIG_DIR, "updater")
 DEFAULT_CONFIG: Dict[str, Any] = {
     "x": None,
     "y": None,
@@ -303,6 +379,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "corner_radius": DEFAULT_CORNER_RADIUS,
     "ping_host": "",
     "ping_port": 53,
+    "show_public_ip": False,
     "daily_date": "",
     "daily_down": 0,
     "daily_up": 0,
@@ -312,29 +389,14 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_APPROVED_KEY = (
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 )
-LOG_PATH = os.path.join(CONFIG_DIR, "netspeedtray.log")
-
-log = logging.getLogger(APP_NAME)
+AUTOSTART_TASK_NAME = APP_NAME
+# 12-byte REG_BINARY written under StartupApproved\Run: first byte 0x02 means
+# "enabled" (0x03 / odd values mean disabled by Task Manager / Settings).
+STARTUP_ENABLED_HEADER = b"\x02" + b"\x00" * 11
 
 
 class _StopLoop(Exception):
     """Internal control-flow signal to break out of a nested adapter scan."""
-
-
-def setup_logging() -> None:
-    """INFO by default (captures launch sentinel); NETSPEEDTRAY_DEBUG=1 for DEBUG."""
-    if log.handlers:
-        return
-    log.setLevel(logging.DEBUG if os.environ.get("NETSPEEDTRAY_DEBUG") else logging.INFO)
-    try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 512 * 1024:
-            os.replace(LOG_PATH, LOG_PATH + ".old")
-        handler: logging.Handler = logging.FileHandler(LOG_PATH, encoding="utf-8")
-    except OSError:
-        handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    log.addHandler(handler)
 
 
 # ---------------------------------------------------------------------------
@@ -435,6 +497,20 @@ def user32():
         u.SystemParametersInfoW.argtypes = [cu, cu, vp, cu]
         u.GetSysColor.restype = cu
         u.GetSysColor.argtypes = [ci]
+        u.IsWindow.restype = ci
+        u.IsWindow.argtypes = [vp]
+        u.IsWindowVisible.restype = ci
+        u.IsWindowVisible.argtypes = [vp]
+        u.CallWindowProcW.restype = ctypes.c_ssize_t
+        u.CallWindowProcW.argtypes = [
+            vp, vp, cu, ctypes.c_size_t, ctypes.c_ssize_t,
+        ]
+        try:
+            # Windows 10 1607+; absent on older builds (fallback in dpi_scale).
+            u.GetDpiForWindow.restype = cu
+            u.GetDpiForWindow.argtypes = [vp]
+        except Exception:
+            pass
     except Exception:
         pass
     _USER32 = u
@@ -577,8 +653,25 @@ def is_fullscreen_app_active(own_hwnds: Tuple[int, ...] = ()) -> bool:
 _taskbar_cache: Tuple[float, List[Tuple[Any, Tuple[int, int, int, int]]]] = (0.0, [])
 
 
+def _valid_taskbar_hwnd(u, hwnd) -> bool:
+    """True when ``hwnd`` is a live, visible taskbar window.
+
+    Early in the logon sequence Explorer may have created the tray window but
+    not shown it yet; binding to such a handle leaves the widget owned by an
+    invisible window. Such handles are skipped and re-queried on the next tick.
+    """
+    if not hwnd:
+        return False
+    try:
+        if not u.IsWindow(hwnd) or not u.IsWindowVisible(hwnd):
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def taskbar_entries(force: bool = False) -> List[Tuple[Any, Tuple[int, int, int, int]]]:
-    """Every taskbar HWND and its bounding rect (primary + secondary monitors)."""
+    """Every visible taskbar HWND and its bounding rect (primary + secondary)."""
     global _taskbar_cache
     now = time.monotonic()
     cached_at, cached = _taskbar_cache
@@ -590,7 +683,7 @@ def taskbar_entries(force: bool = False) -> List[Tuple[Any, Tuple[int, int, int,
     entries: List[Tuple[Any, Tuple[int, int, int, int]]] = []
     try:
         primary_hwnd = u.FindWindowW("Shell_TrayWnd", None)
-        if primary_hwnd:
+        if _valid_taskbar_hwnd(u, primary_hwnd):
             rect = _window_rect(u, primary_hwnd)
             if rect:
                 entries.append((primary_hwnd, rect))
@@ -599,6 +692,8 @@ def taskbar_entries(force: bool = False) -> List[Tuple[Any, Tuple[int, int, int,
             sec_hwnd = u.FindWindowExW(None, sec_hwnd, "Shell_SecondaryTrayWnd", None)
             if not sec_hwnd:
                 break
+            if not _valid_taskbar_hwnd(u, sec_hwnd):
+                continue
             rect = _window_rect(u, sec_hwnd)
             if rect:
                 entries.append((sec_hwnd, rect))
@@ -709,6 +804,7 @@ class Config:
             "auto_hide",
             "snap_edges",
             "check_updates_on_start",
+            "show_public_ip",
         ):
             if not isinstance(self.data.get(flag), bool):
                 self.data[flag] = bool(DEFAULT_CONFIG[flag])
@@ -818,6 +914,23 @@ class SpeedMonitor:
     def _read_counters(self) -> Tuple[int, int]:
         try:
             if self.adapter == ALL_ADAPTERS:
+                # Sum per-NIC counters and skip loopback interfaces: on some
+                # systems the aggregate counter includes loopback traffic,
+                # which would double-count localhost transfers. Falls back to
+                # the aggregate call if per-NIC data is unavailable.
+                try:
+                    per_nic = psutil.net_io_counters(pernic=True) or {}
+                except Exception:
+                    per_nic = {}
+                if isinstance(per_nic, dict) and per_nic:
+                    recv = sent = 0
+                    for name, entry in per_nic.items():
+                        low = str(name).strip().lower()
+                        if low == "lo" or "loopback" in low:
+                            continue
+                        recv += int(entry.bytes_recv)
+                        sent += int(entry.bytes_sent)
+                    return recv, sent
                 c = psutil.net_io_counters()
                 return (c.bytes_recv, c.bytes_sent) if c else (0, 0)
             entry = (psutil.net_io_counters(pernic=True) or {}).get(self.adapter)
@@ -1148,6 +1261,21 @@ class PingMonitor:
 # ---------------------------------------------------------------------------
 # Autostart & Startup Diagnostics
 # ---------------------------------------------------------------------------
+def is_elevated() -> bool:
+    """True when the current process runs with an elevated (admin) token."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _is_windows_store_path(path: str) -> bool:
+    """True for Microsoft Store Python aliases living under ...\\WindowsApps."""
+    return "windowsapps" in (path or "").lower()
+
+
 def autostart_command() -> str:
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
@@ -1155,7 +1283,64 @@ def autostart_command() -> str:
     pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
     if os.path.exists(pythonw):
         exe = pythonw
+    if _is_windows_store_path(exe):
+        # Store Python is an app-execution alias; it is not always launchable
+        # from the Run key at logon. Register it anyway, but log the caveat.
+        log.warning(
+            "startup: Python is the Microsoft Store build (%s); if logon start "
+            "fails, install python.org Python or use the frozen exe",
+            exe,
+        )
     return f'"{exe}" "{os.path.abspath(__file__)}"'
+
+
+def _command_paths(command: str) -> List[str]:
+    """Split a Run command line into its path tokens (quoted or bare)."""
+    paths: List[str] = []
+    rest = (command or "").strip()
+    while rest:
+        if rest.startswith('"'):
+            end = rest.find('"', 1)
+            if end == -1:
+                paths.append(rest[1:])
+                break
+            paths.append(rest[1:end])
+            rest = rest[end + 1:].strip()
+        else:
+            token, _, rest = rest.partition(" ")
+            paths.append(token)
+            rest = rest.strip()
+    return [p for p in paths if p]
+
+
+def _parse_command_path(command: str) -> Optional[str]:
+    paths = _command_paths(command)
+    return paths[0] if paths else None
+
+
+def _autostart_target_exists(command: str) -> bool:
+    """True when every path registered in ``command`` still exists.
+
+    App-execution aliases under ``WindowsApps`` may not be stat-able from
+    every context, so they are not reported as missing.
+    """
+    paths = _command_paths(command)
+    if not paths:
+        return False
+    for path in paths:
+        if os.path.exists(path):
+            continue
+        if _is_windows_store_path(path):
+            continue
+        return False
+    return True
+
+
+def _autostart_matches_current(command: str) -> bool:
+    """True when ``command`` is exactly what autostart_command() builds now."""
+    return os.path.normcase(command.strip()) == os.path.normcase(
+        autostart_command().strip()
+    )
 
 
 def _read_run_value() -> Optional[str]:
@@ -1169,14 +1354,89 @@ def _read_run_value() -> Optional[str]:
         return None
 
 
-def _parse_command_path(command: str) -> Optional[str]:
-    command = (command or "").strip()
-    if not command:
-        return None
-    if command.startswith('"'):
-        end = command.find('"', 1)
-        return command[1:end] if end > 1 else command[1:]
-    return command.split(None, 1)[0]
+def _delete_run_value() -> None:
+    if winreg is None:
+        return
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
+    except OSError:
+        pass
+
+
+def _run_schtasks(args: List[str]) -> Tuple[int, str]:
+    """Run schtasks without flashing a console; returns (returncode, output)."""
+    try:
+        proc = subprocess.run(
+            ["schtasks", *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return proc.returncode, f"{proc.stdout or ''}{proc.stderr or ''}"
+    except Exception as exc:
+        log.debug("schtasks %r failed: %s", args, exc)
+        return 1, str(exc)
+
+
+_logon_task_cache: Tuple[float, bool] = (0.0, False)
+
+
+def _logon_task_exists(force: bool = False) -> bool:
+    """True when the elevated logon scheduled task is registered.
+
+    Cached briefly (3 s) because ``schtasks`` is a process spawn and this is
+    called while building menus and toggling the setting.
+    """
+    global _logon_task_cache
+    if not IS_WINDOWS:
+        return False
+    now = time.monotonic()
+    cached_at, cached = _logon_task_cache
+    if not force and cached_at and now - cached_at < 3.0:
+        return cached
+    code, _ = _run_schtasks(["/Query", "/TN", AUTOSTART_TASK_NAME])
+    exists = code == 0
+    _logon_task_cache = (now, exists)
+    return exists
+
+
+def _create_logon_task() -> bool:
+    """Register (or refresh) an ONLOGON task with the highest run level."""
+    global _logon_task_cache
+    code, out = _run_schtasks(
+        [
+            "/Create",
+            "/TN", AUTOSTART_TASK_NAME,
+            "/TR", autostart_command(),
+            "/SC", "ONLOGON",
+            "/RL", "HIGHEST",
+            "/F",
+        ]
+    )
+    if code != 0:
+        log.warning("startup: schtasks /Create failed (%s): %s", code, out.strip())
+    else:
+        _logon_task_cache = (time.monotonic(), True)
+    return code == 0
+
+
+def _delete_logon_task() -> bool:
+    global _logon_task_cache
+    if not _logon_task_exists(force=True):
+        return True
+    code, out = _run_schtasks(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+    if code != 0:
+        log.warning("startup: schtasks /Delete failed (%s): %s", code, out.strip())
+    else:
+        _logon_task_cache = (time.monotonic(), False)
+    return code == 0
 
 
 def _startup_approved_disabled() -> bool:
@@ -1194,59 +1454,122 @@ def _startup_approved_disabled() -> bool:
 
 
 def _clear_startup_approved_block() -> None:
+    """Re-enable the Run entry in Task Manager / Settings > Startup apps.
+
+    Deleting the value resets the toggle to its default (enabled). If the
+    value cannot be deleted, the documented enabled REG_BINARY header
+    (``0x02`` + eleven zero bytes) is written instead.
+    """
     if winreg is None:
         return
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, 0, winreg.KEY_SET_VALUE
         ) as key:
-            winreg.DeleteValue(key, APP_NAME)
-    except (OSError, FileNotFoundError):
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                winreg.SetValueEx(
+                    key, APP_NAME, 0, winreg.REG_BINARY, STARTUP_ENABLED_HEADER
+                )
+                return
+    except FileNotFoundError:
+        return
+    except OSError:
         pass
+    try:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(
+                key, APP_NAME, 0, winreg.REG_BINARY, STARTUP_ENABLED_HEADER
+            )
+    except OSError:
+        log.debug("startup: could not clear StartupApproved flag", exc_info=True)
 
 
 def is_autostart_enabled() -> bool:
+    """True when autostart is registered for *this* build and not disabled.
+
+    Elevated builds are registered as an ONLOGON scheduled task (Windows
+    silently skips HKCU\\Run entries whose target needs elevation); normal
+    builds use HKCU\\Run. A stale path (exe moved / script renamed) or a
+    Startup-apps disable flag counts as disabled.
+    """
+    if _logon_task_exists():
+        return True
     command = _read_run_value()
-    if command is None or not command.strip():
+    if not command or not command.strip():
+        return False
+    if not _autostart_matches_current(command):
+        return False
+    if not _autostart_target_exists(command):
         return False
     return not _startup_approved_disabled()
 
 
 def set_autostart(enabled: bool) -> bool:
-    if winreg is None:
+    if not IS_WINDOWS or winreg is None:
         return False
+    elevated = is_elevated()
     try:
         if enabled:
-            with winreg.OpenKey(
+            if elevated:
+                # Windows skips HKCU\Run entries that require elevation, so an
+                # elevated build registers a logon task with /RL HIGHEST.
+                ok = _create_logon_task()
+                if ok:
+                    _delete_run_value()
+                return ok
+            _delete_logon_task()  # drop a stale elevated task if one exists
+            with winreg.CreateKeyEx(
                 winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
             ) as key:
-                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, autostart_command())
+                winreg.SetValueEx(
+                    key, APP_NAME, 0, winreg.REG_SZ, autostart_command()
+                )
             _clear_startup_approved_block()
-        else:
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
-            ) as key:
-                try:
-                    winreg.DeleteValue(key, APP_NAME)
-                except FileNotFoundError:
-                    pass
-        return True
-    except OSError:
+            return True
+        task_ok = _delete_logon_task()
+        _delete_run_value()
+        return task_ok
+    except OSError as exc:
+        log.warning("startup: could not update autostart: %s", exc)
         return False
 
 
 def ensure_autostart_healthy() -> None:
-    if winreg is None or not IS_WINDOWS:
+    """Repair a broken autostart entry whose intent is ON."""
+    if not IS_WINDOWS:
+        return
+    if _logon_task_exists():
+        if is_elevated():
+            # Refresh the task so a moved exe / renamed script is repaired.
+            if not _create_logon_task():
+                log.warning("startup: could not refresh logon task %s", AUTOSTART_TASK_NAME)
+        else:
+            log.info(
+                "startup: logon task %s is registered (elevated task)", AUTOSTART_TASK_NAME
+            )
         return
     command = _read_run_value()
     if command is None:
-        return
-    target = _parse_command_path(command)
-    if not command.strip() or not (target and os.path.exists(target)):
+        return  # Autostart is off by intent; nothing to repair.
+    if (
+        not command.strip()
+        or not _autostart_matches_current(command)
+        or not _autostart_target_exists(command)
+    ):
         log.warning(
-            "startup: registry entry is broken (points to %r); re-registering", target
+            "startup: Run entry is stale (registered %r, expected %r); repairing",
+            command,
+            autostart_command(),
         )
-        set_autostart(True)
+        if not set_autostart(True):
+            log.warning("startup: automatic repair of the Run entry failed")
         return
     if _startup_approved_disabled():
         log.warning(
@@ -1269,10 +1592,28 @@ def startup_diagnostics_report() -> str:
         f"{APP_NAME} {APP_VERSION} - startup diagnostics",
         f"exe: {sys.executable}",
         f"frozen build: {bool(getattr(sys, 'frozen', False))}",
+        f"elevated: {is_elevated()}",
         f"command to register: {autostart_command()}",
     ]
+    if _is_windows_store_path(sys.executable):
+        lines.append(
+            "note: Microsoft Store Python (WindowsApps) — the Run key may not "
+            "launch it reliably; prefer the frozen exe"
+        )
     if winreg is None:
         lines.append("winreg unavailable on this platform")
+        return "\n".join(lines)
+    task_present = _logon_task_exists()
+    lines.append(f"logon task '{AUTOSTART_TASK_NAME}' present: {task_present}")
+    if task_present:
+        lines.append("autostart is provided by the scheduled task (elevated build).")
+        if not is_elevated():
+            lines.append(
+                "note: run as administrator to refresh/delete the elevated task."
+            )
+        last = _last_launch_line()
+        lines.append(f"log file: {LOG_PATH}")
+        lines.append(f"last recorded launch: {last or 'none yet'}")
         return "\n".join(lines)
     command = _read_run_value()
     if command is None or not command.strip():
@@ -1288,14 +1629,28 @@ def startup_diagnostics_report() -> str:
         lines.append("PROBLEM: the registered file no longer exists")
         lines.append("       (the exe was moved/renamed after enabling).")
         lines.append("fix: run NetSpeedTray.exe --enable-autostart")
+    if not _autostart_matches_current(command):
+        lines.append("PROBLEM: the Run entry does not match the current build")
+        lines.append("       (it points at an older exe/script location).")
+        lines.append("fix: run NetSpeedTray.exe --enable-autostart")
     if _startup_approved_disabled():
         lines.append("PROBLEM: Windows has this entry DISABLED in Startup apps")
         lines.append("       (Task Manager > Startup apps / Settings > Apps > Startup).")
         lines.append("fix: run NetSpeedTray.exe --enable-autostart")
+    if is_elevated() and not task_present:
+        lines.append(
+            "note: this process is elevated; Windows skips HKCU\\Run entries that "
+            "need elevation — enabling autostart from here uses a logon task."
+        )
     last = _last_launch_line()
     lines.append(f"log file: {LOG_PATH}")
     lines.append(f"last recorded launch: {last or 'none yet'}")
-    if not _startup_approved_disabled() and target and os.path.exists(target):
+    if (
+        not _startup_approved_disabled()
+        and _autostart_matches_current(command)
+        and target
+        and os.path.exists(target)
+    ):
         lines.append(
             "Registry looks healthy. If the app still does not start after reboot:"
         )
@@ -1557,7 +1912,17 @@ def install_update(temp_exe: str) -> bool:
             # Avoid `timeout` which exits immediately when stdin is closed under CREATE_NO_WINDOW.
             fh.write("ping -n 3 127.0.0.1 >nul\r\n")
             fh.write(f'del /f /q "{e_bak}" >nul 2>&1\r\n')
+            # Retry the rename: the exiting exe can hold its file lock for a
+            # moment after the process ends (antivirus / slow handle release).
+            fh.write("set /a renames=0\r\n")
+            fh.write(":renameloop\r\n")
             fh.write(f'rename "{e_cur}" "{e_bak_name}" >nul 2>&1\r\n')
+            fh.write(f'if not exist "{e_cur}" goto renamed\r\n')
+            fh.write("set /a renames+=1\r\n")
+            fh.write("if %renames% lss 10 (ping -n 2 127.0.0.1 >nul & goto renameloop)\r\n")
+            # Rename never succeeded: the old exe is still in place — relaunch it.
+            fh.write("goto launch_old\r\n")
+            fh.write(":renamed\r\n")
             fh.write("set /a tries=0\r\n")
             fh.write(":copyloop\r\n")
             fh.write(f'copy /y "{e_tmp}" "{e_cur}" >nul 2>&1\r\n')
@@ -1578,6 +1943,12 @@ def install_update(temp_exe: str) -> bool:
             fh.write(f'del /f /q "{e_bak}" >nul 2>&1\r\n')
             fh.write(f'del /f /q "{e_tmp}" >nul 2>&1\r\n')
             fh.write('del /f /q "%~f0" >nul 2>&1\r\n')
+            fh.write("exit /b 0\r\n")
+            fh.write(":launch_old\r\n")
+            fh.write(f'start "" "{e_cur}" --wait-for-exit\r\n')
+            fh.write(f'del /f /q "{e_tmp}" >nul 2>&1\r\n')
+            fh.write('del /f /q "%~f0" >nul 2>&1\r\n')
+            fh.write("exit /b 0\r\n")
     except OSError:
         log.warning("updater script write failed", exc_info=True)
         return False
@@ -1780,8 +2151,18 @@ class Tooltip:
             return
         down, up = spark
         c.delete("spark")
-        w = int(c.winfo_width() or scale_px(self.parent, SPARKLINE_WIDTH))
-        h = int(c.winfo_height() or scale_px(self.parent, SPARKLINE_HEIGHT))
+        # An unmapped canvas reports 1x1 — treat that as "not laid out yet"
+        # and draw at the nominal size so the first hover is not blank.
+        try:
+            c.update_idletasks()
+        except tk.TclError:
+            return
+        w = int(c.winfo_width())
+        h = int(c.winfo_height())
+        if w <= 1:
+            w = scale_px(self.parent, SPARKLINE_WIDTH)
+        if h <= 1:
+            h = scale_px(self.parent, SPARKLINE_HEIGHT)
         peak = max([1.0] + list(down) + list(up))
         n = max(len(down), len(up))
         if n < 2:
@@ -2208,6 +2589,15 @@ class ModernContextPanel:
             lambda _x, _y: (
                 w.updates_on_start_var.set(not w.updates_on_start_var.get()),
                 w._on_toggle_updates_on_start(),
+            ),
+        )
+        self._row(
+            inner,
+            "Show public IP (ipify)",
+            "ON" if w.show_public_ip_var.get() else "OFF",
+            lambda _x, _y: (
+                w.show_public_ip_var.set(not w.show_public_ip_var.get()),
+                w._on_toggle_public_ip(),
             ),
         )
 
@@ -2928,6 +3318,8 @@ class SpeedWidget:
         self._hovered = False
         self._faded = False
         self._closing = False
+        self._old_wndproc: Any = None
+        self._wndproc_ref: Any = None
         self._last_system_sample = 0.0
         self._taskbar_docked = False
         self._current_owner_tray: Any = None
@@ -2994,6 +3386,7 @@ class SpeedWidget:
         self._update_lock_indicator()
         self._refresh_layout()
         self._bind_events()
+        self._install_session_end_hook()
         self.root.bind("<Configure>", self._on_configure, add="+")
         self._last_dpi_scale = self.ui_scale
         self.root.after(80, self._first_system_sample)
@@ -3093,6 +3486,13 @@ class SpeedWidget:
             return 0
 
     def _bind_to_taskbar_owner(self, force: bool = False) -> None:
+        """Bind both layers as owned windows of the taskbar on this monitor.
+
+        Owned windows always ride above their owner, which is what keeps the
+        widget above the taskbar without any z-order tricks. An invisible or
+        not-yet-created tray window (early logon, Explorer restart) is skipped
+        so the next retry binds to the real one.
+        """
         u = user32()
         if u is None:
             return
@@ -3102,8 +3502,10 @@ class SpeedWidget:
         except tk.TclError:
             cx = cy = None
         entry = taskbar_entry_near(cx, cy)
-        target_tray = entry[0] if entry else u.FindWindowW("Shell_TrayWnd", None)
-        if not target_tray or (not force and target_tray == self._current_owner_tray):
+        target_tray = entry[0] if entry else None
+        if not target_tray or not _valid_taskbar_hwnd(u, target_tray):
+            return
+        if not force and target_tray == self._current_owner_tray:
             return
         self._current_owner_tray = target_tray
         for window in (self.bg_window, self.root):
@@ -3117,19 +3519,35 @@ class SpeedWidget:
                 pass
 
     def _apply_toolwindow_style(self, window: tk.Misc) -> None:
+        """Hide the window from the taskbar / Alt-Tab without withdraw+deiconify.
+
+        The old ``withdraw(); after(10, deiconify)`` raced ``_restore_position``
+        and ``_raise_windows`` at startup. The extended style is applied before
+        the window is first mapped, so no visibility dance is needed;
+        SWP_FRAMECHANGED makes Windows re-evaluate the non-client frame.
+        """
         u = user32()
         if u is None:
             return
         try:
             hwnd = self._hwnd(window)
+            if not hwnd:
+                return
             style = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
             u.SetWindowLongW(
                 hwnd, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
             )
-            window.withdraw()
-            window.after(10, window.deiconify)
+            u.SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
         except Exception:
-            pass
+            log.debug("toolwindow style failed", exc_info=True)
 
     def _theme_color(self, role: str) -> str:
         """Resolve foreground/surface colors respecting live High Contrast mode."""
@@ -3588,6 +4006,9 @@ class SpeedWidget:
         self.updates_on_start_var = tk.BooleanVar(
             value=bool(self.config.get("check_updates_on_start", True))
         )
+        self.show_public_ip_var = tk.BooleanVar(
+            value=bool(self.config.get("show_public_ip", False))
+        )
 
         self.adapter_menu = tk.Menu(self._menu_host, **menu_opts)
         self._populate_adapter_menu()
@@ -3727,6 +4148,14 @@ class SpeedWidget:
         self.config.set(
             "check_updates_on_start", bool(self.updates_on_start_var.get()), save=True
         )
+
+    def _on_toggle_public_ip(self) -> None:
+        """Public-IP lookup (api.ipify.org) is opt-in; toggling it re-fetches."""
+        enabled = bool(self.show_public_ip_var.get())
+        self.config.set("show_public_ip", enabled, save=True)
+        self._net_info_last = 0.0
+        if not enabled:
+            self._net_info["public_ip"] = "--"
 
     def _open_opacity_popup(self) -> None:
         self.opacity_popup.toggle()
@@ -3973,22 +4402,32 @@ class SpeedWidget:
         u = user32()
         if u is None:
             return
-        target_tray = self._current_owner_tray
-        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
-        for window in (self.bg_window, self.root):
-            if window is None:
-                continue
-            try:
-                hwnd = self._hwnd(window)
-                if not hwnd:
-                    continue
+        # No SWP_SHOWWINDOW: periodic raises must never fight withdraw/deiconify
+        # (e.g. while Explorer restarts the taskbar).
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        try:
+            root_hwnd = self._hwnd(self.root)
+            bg_hwnd = self._hwnd(self.bg_window) if self.bg_window is not None else 0
+            if root_hwnd:
+                # Root (text layer) stays at the top of the topmost band. Do
+                # NOT pass the taskbar handle as hWndInsertAfter: SetWindowPos
+                # places the window *behind* that handle, which buried the card
+                # behind the taskbar instead of above it. Ownership (see
+                # _bind_to_taskbar_owner) keeps owned windows above the taskbar.
                 u.SetWindowPos(
-                    hwnd, ctypes.c_void_p(HWND_TOPMOST), 0, 0, 0, 0, flags
+                    root_hwnd, ctypes.c_void_p(HWND_TOPMOST), 0, 0, 0, 0, flags
                 )
-                if target_tray:
-                    u.SetWindowPos(hwnd, target_tray, 0, 0, 0, 0, flags)
-            except Exception:
-                pass
+            if bg_hwnd:
+                if root_hwnd:
+                    # hWndInsertAfter = root puts the background layer directly
+                    # behind the text layer, keeping the two layers paired.
+                    u.SetWindowPos(bg_hwnd, root_hwnd, 0, 0, 0, 0, flags)
+                else:
+                    u.SetWindowPos(
+                        bg_hwnd, ctypes.c_void_p(HWND_TOPMOST), 0, 0, 0, 0, flags
+                    )
+        except Exception:
+            pass
         try:
             if self.bg_window is not None:
                 self.bg_window.lift()
@@ -4020,6 +4459,57 @@ class SpeedWidget:
             self._refresh_layout()
             self._raise_windows(force=True)
 
+    def _install_session_end_hook(self) -> None:
+        """Flush daily totals when Windows logs off or shuts down.
+
+        Windows sends WM_QUERYENDSESSION / WM_ENDSESSION to top-level windows
+        before terminating the process, where ``atexit`` may never run. The
+        Tk root's window procedure is subclassed to flush synchronously; any
+        failure is non-fatal and leaves the periodic + atexit flushes in charge.
+        """
+        if not IS_WINDOWS:
+            return
+        u = user32()
+        if u is None:
+            return
+        try:
+            hwnd = self._hwnd(self.root)
+            if not hwnd:
+                return
+            proc_type = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_size_t,
+                ctypes.c_ssize_t,
+            )
+
+            def _wndproc(h, msg, wparam, lparam):
+                if msg in (WM_QUERYENDSESSION, WM_ENDSESSION):
+                    try:
+                        self.totals.flush()
+                        self.config.save()
+                    except Exception:
+                        log.debug("session-end flush failed", exc_info=True)
+                old_proc = self._old_wndproc
+                if old_proc:
+                    return u.CallWindowProcW(old_proc, h, msg, wparam, lparam)
+                return 0
+
+            self._wndproc_ref = proc_type(_wndproc)
+            old = u.SetWindowLongPtrW(
+                hwnd, GWLP_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p)
+            )
+            if not old:
+                log.debug("session-end hook not installed (SetWindowLongPtrW failed)")
+                self._wndproc_ref = None
+                return
+            self._old_wndproc = old
+        except Exception:
+            log.debug("session-end hook failed", exc_info=True)
+            self._wndproc_ref = None
+            self._old_wndproc = None
+
     def _atexit_flush(self) -> None:
         try:
             if getattr(self, "_closing", True):
@@ -4048,11 +4538,14 @@ class SpeedWidget:
         self._net_info_last = now
         self._net_info_busy = True
         adapter_snapshot = self.adapter
+        fetch_public = bool(self.config.get("show_public_ip", False))
         threading.Thread(
-            target=self._fetch_net_info, args=(adapter_snapshot,), daemon=True
+            target=self._fetch_net_info,
+            args=(adapter_snapshot, fetch_public),
+            daemon=True,
         ).start()
 
-    def _fetch_net_info(self, adapter: str) -> None:
+    def _fetch_net_info(self, adapter: str, fetch_public: bool = False) -> None:
         info = {"local_ip": "--", "public_ip": "--", "wifi": "--"}
         try:
             try:
@@ -4074,15 +4567,20 @@ class SpeedWidget:
             except Exception:
                 log.debug("local ip read failed", exc_info=True)
 
-            try:
-                req = urllib.request.Request(
-                    "https://api.ipify.org", headers={"User-Agent": APP_NAME}
-                )
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    info["public_ip"] = (
-                        resp.read().decode("ascii", "ignore").strip() or "--"
+            # Public IP is opt-in (config: show_public_ip): it contacts an
+            # external service (api.ipify.org) and is off by default.
+            if fetch_public:
+                try:
+                    req = urllib.request.Request(
+                        "https://api.ipify.org", headers={"User-Agent": APP_NAME}
                     )
-            except Exception:
+                    with urllib.request.urlopen(req, timeout=4) as resp:
+                        info["public_ip"] = (
+                            resp.read().decode("ascii", "ignore").strip() or "--"
+                        )
+                except Exception:
+                    info["public_ip"] = "--"
+            else:
                 info["public_ip"] = "--"
 
             if IS_WINDOWS:
@@ -4094,10 +4592,24 @@ class SpeedWidget:
                         timeout=4,
                         creationflags=CREATE_NO_WINDOW,
                     )
+                    # netsh output is localized ("Signal" is e.g. "سیگنال" on
+                    # a Persian Windows): prefer the English label when present,
+                    # otherwise accept the only value that is a bare percentage
+                    # (the signal line is the only "%"-valued field netsh prints).
+                    signal = fallback = ""
                     for line in (out.stdout or "").splitlines():
-                        if "Signal" in line and "%" in line:
-                            info["wifi"] = line.split(":", 1)[1].strip()
+                        label, sep, value = line.partition(":")
+                        if not sep:
+                            continue
+                        value = value.strip()
+                        if "%" not in value:
+                            continue
+                        if "signal" in label.lower():
+                            signal = value
                             break
+                        if re.fullmatch(r"\d+\s*%", value):
+                            fallback = value
+                    info["wifi"] = signal or fallback or "--"
                 except Exception:
                     info["wifi"] = "--"
         finally:
@@ -4340,7 +4852,11 @@ class SpeedWidget:
                 setattr(self, attr, None)
 
     def _show_tooltip(self) -> None:
-        self.scanner.maybe_scan()
+        # Opening the tooltip kicks the background workers immediately; they
+        # are otherwise only polled while the tooltip stays visible.
+        self.ping.maybe_probe()
+        self._refresh_net_info()
+        self.scanner.maybe_scan(force=True)
         self._sample_proc_speed()
         self.tooltip.show(self._tooltip_data(), self.root)
 
@@ -4462,9 +4978,12 @@ class SpeedWidget:
             except Exception:
                 log.debug("system sample failed", exc_info=True)
         try:
-            self.ping.maybe_probe()
-            self._refresh_net_info()
+            # Latency probe, network-info lookup and per-app I/O sampling only
+            # run while the tooltip is visible: the idle widget does no
+            # background probing, no external requests and no process scans.
             if self.tooltip.visible:
+                self.ping.maybe_probe()
+                self._refresh_net_info()
                 self.scanner.maybe_scan()
                 if now - self._proc_speed_last >= 1.0:
                     self._sample_proc_speed()
@@ -4630,22 +5149,23 @@ def claim_single_instance(wait_seconds: float = 0.0) -> bool:
     if not IS_WINDOWS:
         return True
     try:
-        kernel32 = ctypes.windll.kernel32
+        # use_last_error=True + ctypes.get_last_error() is the documented-safe
+        # pattern: a plain GetLastError() call can be clobbered by intervening
+        # ctypes activity between CreateMutexW and the read.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.restype = ctypes.c_void_p
         kernel32.CreateMutexW.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int,
             ctypes.c_wchar_p,
         ]
-        kernel32.GetLastError.restype = ctypes.c_uint
-        kernel32.GetLastError.argtypes = []
         kernel32.CloseHandle.restype = ctypes.c_int
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
 
         deadline = time.monotonic() + max(0.0, wait_seconds)
         while True:
             handle = kernel32.CreateMutexW(None, 1, f"Local\\{APP_NAME}_singleton")
-            err = kernel32.GetLastError()
+            err = ctypes.get_last_error()
             if handle and err != ERROR_ALREADY_EXISTS:
                 _instance_mutex = handle
                 return True
