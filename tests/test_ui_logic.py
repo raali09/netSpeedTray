@@ -64,10 +64,8 @@ class _FakeWidget:
         self._faded = False
         self.tooltip = types.SimpleNamespace(visible=False)
         self.context_panel = types.SimpleNamespace(window=None, dashboard=None)
-        self.opacity_popup = types.SimpleNamespace(visible=False)
+        self.opacity_popup = types.SimpleNamespace(window=None)
         self.fades = []
-        # Use the real interaction check against these fake attributes.
-        self._is_interacting = lambda: nst.SpeedWidget._is_interacting(self)
 
     def _set_faded(self, faded: bool) -> None:
         self._faded = faded
@@ -112,7 +110,7 @@ class TestAutoHide:
         assert fake._faded is False
 
         fake = _FakeWidget()
-        fake.opacity_popup.visible = True
+        fake.opacity_popup.window = object()
         _tick_idle(fake, 10)
         assert fake._faded is False
 
@@ -143,8 +141,8 @@ class TestPingMonitorProbe:
             port = srv.getsockname()[1]
             pm = nst.PingMonitor("127.0.0.1", port)
             pm._probe()
-            assert pm.online is True
             assert pm.value.endswith(" ms")
+            assert pm.snapshot()[0] == pm.value
         finally:
             srv.close()
 
@@ -161,8 +159,7 @@ class TestPingMonitorProbe:
             port = srv.getsockname()[1]
             pm = nst.PingMonitor("::1", port)
             pm._probe()
-            assert pm.online is True, "IPv6 literal target should be reachable"
-            assert pm.value.endswith(" ms")
+            assert pm.value.endswith(" ms"), "IPv6 literal target should be reachable"
         finally:
             srv.close()
 
@@ -174,5 +171,4 @@ class TestPingMonitorProbe:
         pm = nst.PingMonitor("127.0.0.1", port)
         for _ in range(nst.OFFLINE_CONFIRM_ROUNDS):
             pm._probe()
-        assert pm.online is False
-        assert pm.value == "--"
+        assert pm.value == "offline"

@@ -45,7 +45,6 @@ try:
         format_duration,
         shorten,
         compare_versions,
-        _maybe_int,
     )
 except ImportError as _exc:
     _MSG = (
@@ -93,7 +92,7 @@ def _read_version() -> str:
                 return ver
         except OSError:
             continue
-    return "2.18.4"
+    return "2.18.5"
 
 
 APP_VERSION = _read_version()
@@ -740,13 +739,21 @@ class Config:
 
     def migrate(self) -> None:
         """Run forward-only schema migrations keyed on ``ui_version``."""
-        if "ui_version" not in self.loaded_keys:
-            old_version = 0
+        # ``self.data`` starts as a copy of DEFAULT_CONFIG, which already holds
+        # the *current* UI_VERSION. Reading it directly would make every
+        # migration a no-op for old config files that predate the key, while
+        # treating a brand-new install (no file at all) as version 0 would
+        # write a config file on first launch for no reason.
+        if "ui_version" in self.loaded_keys:
+            raw_version = self.data.get("ui_version", 0)
+        elif self.loaded_keys:
+            raw_version = 0          # existing config from before ui_version existed
         else:
-            try:
-                old_version = int(self.data.get("ui_version", 0))
-            except (TypeError, ValueError):
-                old_version = 0
+            raw_version = self.data.get("ui_version", UI_VERSION)  # fresh install
+        try:
+            old_version = int(raw_version)
+        except (TypeError, ValueError):
+            old_version = 0
         if old_version >= UI_VERSION:
             return
         if "show_sysload" not in self.loaded_keys or old_version < 2:

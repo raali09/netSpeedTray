@@ -4,6 +4,34 @@ All notable changes to NetSpeedTray are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.18.5] - 2026-12-21
+
+The "Clean Rewrite" release — `src/netspeedtray.py` was restructured and the
+release-pipeline blockers are fixed.
+
+### Changed
+- **Rewritten core module** — `src/netspeedtray.py` reorganised (~4,700
+  lines) with DPI-scaled layout helpers (`scale_px` / `scale_pts`), a live
+  High-Contrast palette, a drag threshold so clicks no longer nudge the card,
+  and the Midnight/Classic theme switch and online/offline badge simplified
+  away from the minimal card UI.
+- **Thread-safe PingMonitor** — probes run on a snapshot of the target list,
+  results are read through `snapshot()` / `value`, `socket.create_connection`
+  handles IPv4 and IPv6 targets, and the monitor reports `offline` after
+  `OFFLINE_CONFIRM_ROUNDS` (3) failed rounds.
+- **Safer updater** — update downloads must be HTTPS, go to a `.part` file,
+  are checked for completeness, verified against the release's
+  `SHA256SUMS.txt` digest when published, and can be cancelled.
+
+### Fixed
+- **CI / Release failed at the pyflakes step** — the unused `_maybe_int`
+  import broke the static check before tests or the PyInstaller build ran.
+- **Config migration on fresh installs** — `migrate()` no longer writes a
+  config file on a brand-new install while still migrating old configs that
+  predate `ui_version`.
+- **Tests aligned with the rewritten APIs** (`PingMonitor.snapshot()`,
+  opacity-popup `.window` check).
+
 ## [2.18.4] - 2026-12-21
 
 A full code-review pass: every confirmed defect from the review is fixed and
