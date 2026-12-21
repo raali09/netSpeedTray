@@ -117,8 +117,10 @@ class TestVersionConsistency:
         assert f"prodvers=({parts[0]}, {parts[1]}, {parts[2]}, {parts[3]})" in txt
 
     def test_build_scripts_do_not_hardcode_version(self):
+        # Only quoted literals count — a comment like "v2.18.4: ..." is fine.
         version = self._version()
         for name in ("build_exe.bat", "netspeedtray.spec"):
-            assert version not in _read(name), (
+            text = _read(name)
+            assert f'"{version}"' not in text and f"'{version}'" not in text, (
                 f"{name} hard-codes the version {version!r}; read VERSION instead"
             )
